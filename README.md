@@ -1,6 +1,6 @@
 # FastCopy
 
-**A classic Total Commander-style copy tool that works 10x faster on Windows for large files.**
+**A classic Total Commander-style copy tool that works 7x faster on Windows for small files.**
 
 Forget about waiting hours for your files to copy. FastCopy runs Windows' own `robocopy` with 16 threads, in a two-panel file manager.
 Nothing to install: it needs only Windows and the built-in PowerShell.
