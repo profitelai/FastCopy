@@ -36,7 +36,7 @@ function Open-Folder($pane, $path, $focusName) {
     try {
         if ($path -match '^[A-Za-z]:$') { $path += "\" }
         $full = (Get-Item -LiteralPath $path -Force -ErrorAction Stop).FullName
-        $entries = @(Get-ChildItem -LiteralPath $full -ErrorAction Stop |
+        $entries = @(Get-ChildItem -LiteralPath $full -Force -ErrorAction Stop |
             Sort-Object @{ Expression = { -not $_.PSIsContainer } }, Name)
     } catch {
         Show-Message "Cannot open folder:`n$path`n`n$($_.Exception.Message)"
@@ -51,19 +51,34 @@ function Open-Folder($pane, $path, $focusName) {
     $list.Items.Clear()
 
     if (Split-Path $full -Parent) {
-        $up = $list.Items.Add("[..]")
+        $up = $list.Items.Add("[..]", "up")
         $up.Tag = $null
     }
+    $pane.Files = 0
+    $pane.Folders = 0
+    $pane.Bytes = [long]0
     foreach ($entry in $entries) {
         if ($entry.PSIsContainer) {
-            $item = $list.Items.Add("[$($entry.Name)]")
+            $item = $list.Items.Add("[$($entry.Name)]", "folder")
+            [void]$item.SubItems.Add("")
             [void]$item.SubItems.Add("<DIR>")
-            $item.Font = $script:boldFont
+            $pane.Folders++
         } else {
-            $item = $list.Items.Add($entry.Name)
-            [void]$item.SubItems.Add((Format-Size $entry.Length))
+            $base = [System.IO.Path]::GetFileNameWithoutExtension($entry.Name)
+            $ext = $entry.Extension.TrimStart('.')
+            if (-not $base) { $base = $entry.Name; $ext = "" }
+            $item = $list.Items.Add($base, "file")
+            [void]$item.SubItems.Add($ext)
+            [void]$item.SubItems.Add($entry.Length.ToString("N0"))
+            $pane.Files++
+            $pane.Bytes += $entry.Length
         }
         [void]$item.SubItems.Add($entry.LastWriteTime.ToString("yyyy-MM-dd HH:mm"))
+        $flags = ""
+        foreach ($flag in @(@("ReadOnly", "r"), @("Archive", "a"), @("Hidden", "h"), @("System", "s"))) {
+            $flags += if ($entry.Attributes -band [System.IO.FileAttributes]$flag[0]) { $flag[1] } else { "-" }
+        }
+        [void]$item.SubItems.Add($flags)
         $item.Tag = $entry
     }
     $list.EndUpdate()
@@ -77,9 +92,35 @@ function Open-Folder($pane, $path, $focusName) {
         $target.Focused = $true
         $target.EnsureVisible()
     }
-    $root = [System.IO.Path]::GetPathRoot($full)
-    $index = $pane.Drive.Items.IndexOf($root.ToUpper())
-    if ($pane.Drive.SelectedIndex -ne $index) { $pane.Drive.SelectedIndex = $index }
+    Show-Drive $pane
+    Update-Footer $pane
+}
+
+# Marks the current drive button and shows its free space
+function Show-Drive($pane) {
+    $root = [System.IO.Path]::GetPathRoot($pane.Path).ToUpper()
+    foreach ($button in $pane.Drives.Items) {
+        if ($button -is [System.Windows.Forms.ToolStripButton]) { $button.Checked = $button.Tag -eq $root }
+    }
+    $text = $root
+    try {
+        $drive = New-Object System.IO.DriveInfo($root)
+        if ($drive.IsReady) {
+            $text = "[{0}]  {1:N0} k of {2:N0} k free" -f $drive.VolumeLabel, ($drive.AvailableFreeSpace / 1KB), ($drive.TotalSize / 1KB)
+        }
+    } catch { }
+    $pane.Info.Text = $text
+}
+
+# The line under each list: how much is ticked out of what is there
+function Update-Footer($pane) {
+    $bytes = [long]0; $files = 0; $folders = 0
+    foreach ($item in $pane.List.CheckedItems) {
+        if (-not $item.Tag) { continue }
+        if ($item.Tag.PSIsContainer) { $folders++ } else { $files++; $bytes += $item.Tag.Length }
+    }
+    $pane.Footer.Text = "{0:N0} k / {1:N0} k in {2} / {3} file(s), {4} / {5} dir(s)" -f
+        ($bytes / 1KB), ($pane.Bytes / 1KB), $files, $pane.Files, $folders, $pane.Folders
 }
 
 function Open-Parent($pane) {
@@ -160,7 +201,7 @@ function Test-SameFolder($a, $b) {
 # Returns why a transfer cannot run, or nothing when it can
 function Get-Problem($t) {
     if (-not (Test-Path -LiteralPath $t.Destination)) { return "The destination folder does not exist." }
-    if ($t.Source.TrimEnd('\') -eq $t.Destination.TrimEnd('\') -or (Test-SameFolder $t.Source $t.Destination)) {
+    if (-not $t.Zip -and ($t.Source.TrimEnd('\') -eq $t.Destination.TrimEnd('\') -or (Test-SameFolder $t.Source $t.Destination))) {
         return "Both panes show the same folder. Open a different folder in the other pane."
     }
     foreach ($item in $t.Items) {
@@ -184,6 +225,7 @@ function Start-Transfer([bool]$move) {
 
     $t = [pscustomobject]@{
         Verb = if ($move) { "Move" } else { "Copy" }
+        Zip = $false
         Move = $move
         Items = $items
         Source = $pane.Path
@@ -204,10 +246,15 @@ function Start-Transfer([bool]$move) {
     $names = ($items | Select-Object -First 8 | ForEach-Object { "  " + $_.Name }) -join "`n"
     if ($items.Count -gt 8) { $names += "`n  ... and $($items.Count - 8) more" }
     $question = "$($t.Verb) $($items.Count) item(s):`n$names`n`nTo: $($t.Destination)"
-    if ($existing) { $question += "`n`n$existing already exist there. Files with the same name will be overwritten." }
+    if ($existing) {
+        $rule = if ($t.Newer) { "They are replaced only where the source is newer or the same age." } else { "Files with the same name will be overwritten." }
+        $question += "`n`n$existing already exist there. $rule"
+    }
     if ($t.Mirror) { $question += "`n`nMIRROR IS ON: files inside the destination folders that are not in the source will be DELETED." }
     if ($script:busy) { $question += "`n`nAnother transfer is running, so this one will be added to the queue." }
-    if (-not (Confirm-Action $question)) { return }
+    # A plain copy with "only if newer" cannot lose anything newer, so it does not ask
+    $ask = $move -or $t.Mirror -or -not $t.Newer
+    if ($ask -and -not (Confirm-Action $question)) { return }
 
     $what = if ($items.Count -eq 1) { $items[0].Name } else { "$($items.Count) items" }
     $t.Title = "$($t.Verb) $what  ->  $($t.Destination)"
@@ -218,6 +265,54 @@ function Start-Transfer([bool]$move) {
     $pane.List.SelectedItems.Clear()
 
     if ($script:busy) { Update-Queue } else { Start-NextTransfer }
+}
+
+# Zips the selection into the other pane's folder; an existing zip is never overwritten
+function Start-Zip {
+    $pane = $script:active
+    $items = @(Get-ChosenItems $pane)
+    if (-not $items.Count) { Show-Message "Tick or highlight the files or folders first."; return }
+
+    $t = [pscustomobject]@{
+        Verb = "Zip"; Zip = $true; Move = $false; Mirror = $false; Newer = $false
+        Items = $items
+        Source = $pane.Path
+        Destination = (Get-OtherPane).Path
+        Log = $script:logBox.Checked
+        Title = ""
+    }
+    $problem = Get-Problem $t
+    if ($problem) { Show-Message $problem; return }
+
+    $what = if ($items.Count -eq 1) { $items[0].Name } else { "$($items.Count) items" }
+    $t.Title = "Zip $what  ->  $($t.Destination)"
+    [void]$script:waiting.Add($t)
+    foreach ($item in @($pane.List.CheckedItems)) { $item.Checked = $false }
+    $pane.List.SelectedItems.Clear()
+    if ($script:busy) { Update-Queue } else { Start-NextTransfer }
+}
+
+# Named after the single item, or after the folder the items are in
+function Get-ZipPath($t) {
+    $base = if ($t.Items.Count -eq 1) {
+        if ($t.Items[0].PSIsContainer) { $t.Items[0].Name } else { [System.IO.Path]::GetFileNameWithoutExtension($t.Items[0].Name) }
+    } else { (Split-Path $t.Source -Leaf) -replace '[\\/:]', '' }
+    if (-not $base) { $base = "archive" }
+    $path = Join-Path $t.Destination "$base.zip"
+    $n = 2
+    while ((Test-Path -LiteralPath $path) -or (Test-Path -LiteralPath "$path.partial")) {
+        $path = Join-Path $t.Destination "$base ($n).zip"
+        $n++
+    }
+    $path
+}
+
+function Remove-ZipLeftovers {
+    foreach ($file in $script:zipSpec, $script:zipPartial) {
+        if ($file -and [System.IO.File]::Exists($file)) { [System.IO.File]::Delete($file) }
+    }
+    $script:zipSpec = $null
+    $script:zipPartial = $null
 }
 
 function Start-NextTransfer {
@@ -242,17 +337,18 @@ function Invoke-Transfer($t) {
     $script:logFile = $null
     $move = $t.Move
 
-    $common = @("/MT:16", "/R:2", "/W:2", "/NP", "/NFL", "/NDL", "/XJ")
+    $common = @("/MT:16", "/R:2", "/W:2", "/NP", "/NDL", "/BYTES", "/XJ")
+    $script:scans = New-Object System.Collections.Queue
     if ($t.Newer) { $common += "/XO" }
     if ($t.Log) {
         $logDir = Join-Path $PSScriptRoot "logs"
         New-Item -ItemType Directory -Path $logDir -Force | Out-Null
         $script:logFile = Join-Path $logDir ("copy_log_{0}.log" -f (Get-Date -Format "yyyyMMdd_HHmmss"))
-        $common += "/LOG+:" + (Format-Arg $script:logFile)
     }
 
     $files = @()
-    foreach ($item in $t.Items) {
+    if ($t.Zip) { $script:jobs.Enqueue($t) }
+    foreach ($item in @($t.Items | Where-Object { -not $t.Zip })) {
         $target = Join-Path $t.Destination $item.Name
 
         # Moving on the same drive is only a rename, so do it at once when nothing is in the way
@@ -270,7 +366,9 @@ function Invoke-Transfer($t) {
             $extra = @("/E")
             if ($move) { $extra += "/MOVE", "/IS", "/IT" }
             if ($t.Mirror) { $extra += "/MIR" }
-            $script:jobs.Enqueue((@((Format-Arg $item.FullName), (Format-Arg $target)) + $extra + $common) -join " ")
+            $where = @((Format-Arg $item.FullName), (Format-Arg $target))
+            $script:jobs.Enqueue(($where + $extra + $common) -join " ")
+            Add-Scan ($where + "/E") $move $t.Newer
         } else {
             $files += $item.Name
         }
@@ -284,37 +382,172 @@ function Invoke-Transfer($t) {
     foreach ($name in $files) {
         if ($batch.Count -and $length + $name.Length -gt 28000) {
             $script:jobs.Enqueue((@($head) + $batch + $extra + $common) -join " ")
+            Add-Scan (@($head) + $batch) $move $t.Newer
             $batch = @()
             $length = 0
         }
         $batch += Format-Arg $name
         $length += $name.Length + 3
     }
-    if ($batch.Count) { $script:jobs.Enqueue((@($head) + $batch + $extra + $common) -join " ") }
+    if ($batch.Count) {
+        $script:jobs.Enqueue((@($head) + $batch + $extra + $common) -join " ")
+        Add-Scan (@($head) + $batch) $move $t.Newer
+    }
 
-    $script:total = $script:jobs.Count
+    $script:totalBytes = [long]0
+    $script:doneBytes = [long]0
+    $script:scanning = $false
     $script:started = Get-Date
     Set-Busy $true
     Start-NextJob
     $script:timer.Start()
 }
 
-function Start-NextJob {
-    if (-not $script:jobs.Count) { $script:process = $null; return }
+# The scan never carries /MOVE, /MOV or /MIR, and /L makes it list only
+function Add-Scan($what, $move, $newer) {
+    $options = @("/L", "/NFL", "/NDL", "/NJH", "/BYTES", "/XJ", "/R:0", "/W:0")
+    if ($move) { $options += "/IS", "/IT" }
+    if ($newer) { $options += "/XO" }
+    $script:scans.Enqueue((@($what) + $options) -join " ")
+}
+
+function Start-ZipWorker($t) {
+    $script:tail = Join-Path ([System.IO.Path]::GetTempPath()) ("fastcopy-" + [guid]::NewGuid().ToString("N") + ".log")
+    $script:tailAt = 0
+    $script:tailRest = ""
+    $out = Get-ZipPath $t
+    $script:zipPartial = "$out.partial"
+    $script:zipSpec = [System.IO.Path]::ChangeExtension($script:tail, ".json")
+    @{ Items = @($t.Items | ForEach-Object { $_.FullName }); Out = $out; Log = $script:tail } |
+        ConvertTo-Json | Set-Content -LiteralPath $script:zipSpec -Encoding UTF8
     $info = New-Object System.Diagnostics.ProcessStartInfo
-    $info.FileName = "robocopy.exe"
-    $info.Arguments = $script:jobs.Dequeue()
+    $info.FileName = "powershell.exe"
+    $info.Arguments = "-NoProfile -ExecutionPolicy Bypass -File " +
+        (Format-Arg (Join-Path $PSScriptRoot "ZipWorker.ps1")) + " -Spec " + (Format-Arg $script:zipSpec)
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $script:process = [System.Diagnostics.Process]::Start($info)
-    Update-Queue
+}
+
+function Start-Robocopy($arguments) {
+    $script:tail = Join-Path ([System.IO.Path]::GetTempPath()) ("fastcopy-" + [guid]::NewGuid().ToString("N") + ".log")
+    $script:tailAt = 0
+    $script:tailRest = ""
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = "robocopy.exe"
+    $info.Arguments = "$arguments /UNILOG:" + (Format-Arg $script:tail)
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $script:process = [System.Diagnostics.Process]::Start($info)
+}
+
+# Text robocopy has added to the current log since the last call
+function Read-Tail {
+    if (-not $script:tail -or -not [System.IO.File]::Exists($script:tail)) { return "" }
+    $stream = New-Object System.IO.FileStream($script:tail, "Open", "Read", "ReadWrite")
+    try {
+        $count = $stream.Length - $script:tailAt
+        $count -= $count % 2
+        if ($count -le 0) { return "" }
+        $buffer = New-Object byte[] $count
+        [void]$stream.Seek($script:tailAt, "Begin")
+        $read = $stream.Read($buffer, 0, $count)
+        $script:tailAt += $read
+        return [System.Text.Encoding]::Unicode.GetString($buffer, 0, $read).TrimStart([char]0xFEFF)
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+# Adds up the sizes of the files robocopy has started on
+function Add-Done([switch]$final) {
+    $text = $script:tailRest + (Read-Tail)
+    # The zip worker reports its own total
+    $total = [regex]::Match($text, '(?m)^TOTAL (\d+)')
+    if ($total.Success) { $script:totalBytes = [long]$total.Groups[1].Value }
+    $end = if ($final) { $text.Length } else { $text.LastIndexOf("`n") + 1 }
+    $script:tailRest = $text.Substring($end)
+    $pattern = '(?m)^\s*(?:New File|Newer|Older|Same|Tweaked|Modified|Changed)\s+(\d+)\s'
+    foreach ($match in [regex]::Matches($text.Substring(0, $end), $pattern, "IgnoreCase")) {
+        $script:doneBytes += [long]$match.Groups[1].Value
+    }
+}
+
+function Close-Job {
+    if ($script:scanning) {
+        $match = [regex]::Match((Read-Tail), '(?m)^\s*Bytes\s*:\s*\d+\s+(\d+)')
+        if ($match.Success) { $script:totalBytes += [long]$match.Groups[1].Value }
+    } else {
+        Add-Done -final
+        if ($script:logFile -and [System.IO.File]::Exists($script:tail)) {
+            Add-Content -LiteralPath $script:logFile -Value (Get-Content -LiteralPath $script:tail -Encoding Unicode) -Encoding UTF8
+        }
+    }
+    if ([System.IO.File]::Exists($script:tail)) { [System.IO.File]::Delete($script:tail) }
+    Remove-ZipLeftovers
+}
+
+# All the measuring runs first, then the copying
+function Start-NextJob {
+    $script:process = $null
+    if ($script:scans.Count) {
+        $script:scanning = $true
+        Start-Robocopy $script:scans.Dequeue()
+    } elseif ($script:jobs.Count) {
+        if ($script:scanning) {
+            $script:scanning = $false
+            $script:started = Get-Date
+        }
+        $job = $script:jobs.Dequeue()
+        if ($job -is [string]) { Start-Robocopy $job } else { Start-ZipWorker $job }
+    } else { return }
+    Show-Progress
+}
+
+function Format-Time([double]$seconds) {
+    if ($seconds -ge 3600) { return "{0} h {1} min" -f [math]::Floor($seconds / 3600), [math]::Floor(($seconds % 3600) / 60) }
+    if ($seconds -ge 60) { return "{0} min {1} s" -f [math]::Floor($seconds / 60), [math]::Floor($seconds % 60) }
+    "{0} s" -f [math]::Ceiling($seconds)
+}
+
+function Show-Progress {
+    if (-not $script:current) { return }
+    $verb = $script:current.Verb
+    $queued = if ($script:waiting.Count) { ", $($script:waiting.Count) waiting" } else { "" }
+    if ($script:scanning -or $script:totalBytes -le 0) {
+        $script:progress.Style = "Marquee"
+        $text = if ($script:scanning) { "$($verb): measuring size..." } else { "$($verb): working..." }
+        $script:form.Text = "FastCopy"
+    } else {
+        # A file counts when robocopy starts it, so hold at 99 until the job really ends
+        $percent = [int][math]::Min(99, [math]::Floor(100 * $script:doneBytes / $script:totalBytes))
+        $elapsed = ((Get-Date) - $script:started).TotalSeconds
+        $eta = "estimating time..."
+        $speed = ""
+        if ($script:doneBytes -gt 0 -and $elapsed -ge 1) { $speed = "$(Format-Size ([long]($script:doneBytes / $elapsed)))/s, " }
+        if ($percent -ge 99) { $eta = "finishing..." }
+        elseif ($script:doneBytes -gt 0 -and $elapsed -ge 3) {
+            $eta = "about " + (Format-Time ($elapsed * ($script:totalBytes - $script:doneBytes) / $script:doneBytes)) + " left"
+        }
+        $done = Format-Size ([math]::Min($script:doneBytes, $script:totalBytes))
+        $text = "$($verb): $percent% - $done of $(Format-Size $script:totalBytes), $speed$eta"
+        $script:progress.Style = "Continuous"
+        $script:progress.Value = $percent
+        $script:form.Text = "$percent% - FastCopy"
+    }
+    $script:statusLabel.Text = $text + $queued
 }
 
 function Step-Transfer {
     if ($script:process) {
-        if (-not $script:process.HasExited) { return }
+        if (-not $script:process.HasExited) {
+            if (-not $script:scanning) { Add-Done }
+            Show-Progress
+            return
+        }
+        Close-Job
         # Robocopy exit codes: below 8 is success, 8 and above means something failed
-        if ($script:process.ExitCode -ge 8 -or $script:process.ExitCode -lt 0) { $script:failures++ }
+        if (-not $script:scanning -and ($script:process.ExitCode -ge 8 -or $script:process.ExitCode -lt 0)) { $script:failures++ }
         Start-NextJob
         if ($script:process) { return }
     }
@@ -323,6 +556,8 @@ function Step-Transfer {
     $seconds = "{0:N1}" -f ((Get-Date) - $script:started).TotalSeconds
     $left = @($script:moved | Where-Object { Test-Path -LiteralPath $_ }).Count
     $result = "$($done.Verb) done in $seconds s"
+    $took = ((Get-Date) - $script:started).TotalSeconds
+    if ($script:doneBytes -gt 0 -and $took -gt 0) { $result += " at $(Format-Size ([long]($script:doneBytes / $took)))/s" }
     $warning = $null
     if ($script:failures) {
         $result = "$($done.Verb) finished with errors."
@@ -348,8 +583,7 @@ function Update-Queue {
     foreach ($t in $script:waiting) { [void]$script:queueBox.Items.Add("Waiting:  $($t.Title)") }
     $script:queueBox.EndUpdate()
     if ($script:current) {
-        $step = $script:total - $script:jobs.Count
-        $script:statusLabel.Text = "$($script:current.Verb): step $step of $($script:total), $($script:waiting.Count) waiting..."
+        Show-Progress
     }
 }
 
@@ -371,6 +605,8 @@ function Stop-Transfer {
         $script:process.Kill()
         $script:process.WaitForExit()
     }
+    if ($script:tail -and [System.IO.File]::Exists($script:tail)) { [System.IO.File]::Delete($script:tail) }
+    Remove-ZipLeftovers
     $script:current = $null
     Set-Busy $false
     Update-Panes
@@ -389,6 +625,7 @@ function Set-Busy([bool]$busy) {
     $script:progress.Visible = $busy
     $script:cancelButton.Enabled = $busy
     $script:queueBox.Visible = $busy
+    if (-not $busy) { $script:form.Text = "FastCopy" }
     Update-Queue
 }
 
@@ -408,12 +645,38 @@ function New-Folder {
 
 $script:form = New-Object System.Windows.Forms.Form
 $form.Text = "FastCopy"
-$form.Size = New-Object System.Drawing.Size(1100, 700)
-$form.MinimumSize = New-Object System.Drawing.Size(800, 450)
+$form.Size = New-Object System.Drawing.Size(1200, 760)
+$form.MinimumSize = New-Object System.Drawing.Size(900, 500)
 $form.StartPosition = "CenterScreen"
 $form.KeyPreview = $true
 $form.Font = New-Object System.Drawing.Font("Segoe UI", 9)
-$script:boldFont = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
+
+# Small icons drawn here, so no image files are needed
+$script:icons = New-Object System.Windows.Forms.ImageList
+$icons.ColorDepth = "Depth32Bit"
+function Add-Icon($name, [scriptblock]$draw) {
+    $bitmap = New-Object System.Drawing.Bitmap(16, 16)
+    $g = [System.Drawing.Graphics]::FromImage($bitmap)
+    & $draw $g
+    $g.Dispose()
+    $script:icons.Images.Add($name, $bitmap)
+}
+Add-Icon "folder" { param($g)
+    $g.FillRectangle([System.Drawing.Brushes]::Goldenrod, 1, 3, 6, 3)
+    $g.FillRectangle([System.Drawing.Brushes]::Gold, 1, 5, 14, 9)
+    $g.DrawRectangle([System.Drawing.Pens]::DarkGoldenrod, 1, 5, 13, 8)
+}
+Add-Icon "file" { param($g)
+    $g.FillRectangle([System.Drawing.Brushes]::White, 3, 1, 10, 13)
+    $g.DrawRectangle([System.Drawing.Pens]::DimGray, 3, 1, 9, 13)
+    foreach ($y in 5, 8, 11) { $g.DrawLine([System.Drawing.Pens]::SteelBlue, 5, $y, 10, $y) }
+}
+Add-Icon "up" { param($g)
+    $brush = [System.Drawing.Brushes]::ForestGreen
+    $g.FillPolygon($brush, [System.Drawing.Point[]]@(
+        (New-Object System.Drawing.Point(8, 1)), (New-Object System.Drawing.Point(14, 8)), (New-Object System.Drawing.Point(2, 8))))
+    $g.FillRectangle($brush, 6, 8, 4, 7)
+}
 
 $layout = New-Object System.Windows.Forms.TableLayoutPanel
 $layout.Dock = "Fill"
@@ -427,53 +690,65 @@ $form.Controls.Add($layout)
 function New-Pane([int]$column) {
     $panel = New-Object System.Windows.Forms.Panel
     $panel.Dock = "Fill"
+    $panel.Margin = New-Object System.Windows.Forms.Padding(1)
 
     $list = New-Object System.Windows.Forms.ListView
     $list.Dock = "Fill"
     $list.View = "Details"
+    $list.SmallImageList = $script:icons
     $list.CheckBoxes = $true
     $list.FullRowSelect = $true
     $list.MultiSelect = $true
     $list.HideSelection = $false
-    [void]$list.Columns.Add("Name", 280)
+    [void]$list.Columns.Add("Name", 250)
+    [void]$list.Columns.Add("Ext", 50)
     [void]$list.Columns.Add("Size", 90, "Right")
-    [void]$list.Columns.Add("Modified", 120)
+    [void]$list.Columns.Add("Date", 115)
+    [void]$list.Columns.Add("Attr", 45)
 
-    $bar = New-Object System.Windows.Forms.Panel
-    $bar.Dock = "Top"
-    $bar.Height = 28
+    $drives = New-Object System.Windows.Forms.ToolStrip
+    $drives.Dock = "Top"
+    $drives.GripStyle = "Hidden"
+    $drives.RenderMode = "System"
+
+    $info = New-Object System.Windows.Forms.ToolStripLabel
+    $info.Alignment = "Right"
 
     $pathBox = New-Object System.Windows.Forms.TextBox
-    $pathBox.Dock = "Fill"
+    $pathBox.Dock = "Top"
 
-    $drive = New-Object System.Windows.Forms.ComboBox
-    $drive.Dock = "Left"
-    $drive.Width = 60
-    $drive.DropDownStyle = "DropDownList"
-    foreach ($d in [System.IO.DriveInfo]::GetDrives()) { [void]$drive.Items.Add($d.Name.ToUpper()) }
+    $footer = New-Object System.Windows.Forms.Label
+    $footer.Dock = "Bottom"
+    $footer.Height = 20
+    $footer.TextAlign = "MiddleLeft"
 
-    $up = New-Object System.Windows.Forms.Button
-    $up.Dock = "Right"
-    $up.Width = 50
-    $up.Text = "Up"
-
-    # The control that fills the space is added first so the docked edges are laid out before it
-    $bar.Controls.AddRange(@($pathBox, $drive, $up))
-    $panel.Controls.AddRange(@($list, $bar))
+    # The control that fills the space is added first; the last one added docks outermost
+    $panel.Controls.AddRange(@($list, $pathBox, $drives, $footer))
     $layout.Controls.Add($panel, $column, 0)
 
-    $pane = [pscustomobject]@{ List = $list; PathBox = $pathBox; Drive = $drive; Path = ""; DoubleClick = $false }
-    foreach ($control in $list, $pathBox, $drive, $up) { $control.Tag = $pane }
+    $pane = [pscustomobject]@{ List = $list; PathBox = $pathBox; Drives = $drives; Info = $info; Footer = $footer
+        Path = ""; DoubleClick = $false; Files = 0; Folders = 0; Bytes = [long]0 }
+    $list.Tag = $pane
+    $pathBox.Tag = $pane
+
+    foreach ($d in [System.IO.DriveInfo]::GetDrives()) {
+        $button = New-Object System.Windows.Forms.ToolStripButton
+        $button.Text = $d.Name.Substring(0, 1).ToLower()
+        $button.Tag = $d.Name.ToUpper()
+        $button.ToolTipText = $d.Name
+        $button | Add-Member -NotePropertyName Pane -NotePropertyValue $pane
+        $button.Add_Click({
+            Set-ActivePane $this.Pane
+            Open-Folder $this.Pane $this.Tag
+            [void]$this.Pane.List.Focus()
+        })
+        [void]$drives.Items.Add($button)
+    }
+    [void]$drives.Items.Add($info)
 
     $list.Add_Enter({ Set-ActivePane $this.Tag })
     $pathBox.Add_Enter({ Set-ActivePane $this.Tag })
     $list.Add_ItemActivate({ Open-Item $this.Tag })
-    $up.Add_Click({ Set-ActivePane $this.Tag; Open-Parent $this.Tag })
-    $drive.Add_SelectionChangeCommitted({
-        Set-ActivePane $this.Tag
-        Open-Folder $this.Tag ([string]$this.SelectedItem)
-        $this.Tag.List.Focus()
-    })
     $pathBox.Add_KeyDown({
         if ($_.KeyCode -eq "Return") {
             $_.SuppressKeyPress = $true
@@ -481,8 +756,14 @@ function New-Pane([int]$column) {
             $this.Tag.List.Focus()
         }
     })
-    # A double-click opens the item, so it must not also tick it
-    $list.Add_MouseDown({ $this.Tag.DoubleClick = $_.Clicks -gt 1 })
+    # A double-click opens the item, so it must not also tick it. Right-click ticks.
+    $list.Add_MouseDown({
+        $this.Tag.DoubleClick = $_.Clicks -gt 1
+        if ($_.Button -eq "Right") {
+            $item = $this.GetItemAt($_.X, $_.Y)
+            if ($item -and $item.Tag) { $item.Checked = -not $item.Checked }
+        }
+    })
     $list.Add_MouseUp({ $this.Tag.DoubleClick = $false })
     $list.Add_ItemCheck({
         $modifiers = [System.Windows.Forms.Control]::ModifierKeys
@@ -490,6 +771,11 @@ function New-Pane([int]$column) {
             ($this.Items[$_.Index].Text -eq "[..]")) {
             $_.NewValue = $_.CurrentValue
         }
+    })
+    # Ticked files show in red
+    $list.Add_ItemChecked({
+        $_.Item.ForeColor = if ($_.Item.Checked) { [System.Drawing.Color]::Red } else { $this.ForeColor }
+        Update-Footer $this.Tag
     })
     $list.Add_PreviewKeyDown({ if ($_.KeyCode -eq "Tab") { $_.IsInputKey = $true } })
     $list.Add_KeyDown({
@@ -519,53 +805,71 @@ function New-Pane([int]$column) {
 
 $script:panes = @((New-Pane 0), (New-Pane 1))
 
-$bottom = New-Object System.Windows.Forms.FlowLayoutPanel
-$bottom.Dock = "Bottom"
-$bottom.AutoSize = $true
-$bottom.Padding = New-Object System.Windows.Forms.Padding(4)
-$form.Controls.Add($bottom)
-
-function New-Button($text, $action) {
-    $button = New-Object System.Windows.Forms.Button
-    $button.Text = $text
-    $button.AutoSize = $true
-    $button.Height = 30
-    $button.Add_Click($action)
-    $bottom.Controls.Add($button)
-    $button
+function Set-Marks([bool]$on) {
+    foreach ($item in $script:active.List.Items) { if ($item.Tag) { $item.Checked = $on } }
 }
+
+function Edit-File {
+    $item = $script:active.List.FocusedItem
+    if ($item -and $item.Tag -and -not $item.Tag.PSIsContainer) {
+        Start-Process notepad.exe -ArgumentList (Format-Arg $item.Tag.FullName)
+    }
+}
+
+# Menu and toolbar
+$toolbar = New-Object System.Windows.Forms.ToolStrip
+$toolbar.GripStyle = "Hidden"
+$toolbar.RenderMode = "System"
+foreach ($entry in @(
+    @("Refresh", { Update-Panes }), @("Copy", { Start-Transfer $false }), @("Move", { Start-Transfer $true }),
+    @("Zip", { Start-Zip }), @("New folder", { New-Folder }), @("Mark all", { Set-Marks $true }), @("Unmark all", { Set-Marks $false }))) {
+    $button = $toolbar.Items.Add($entry[0])
+    $button.Add_Click($entry[1])
+}
+$form.Controls.Add($toolbar)
+
+$menu = New-Object System.Windows.Forms.MenuStrip
+function Add-Menu($title, $entries) {
+    $top = New-Object System.Windows.Forms.ToolStripMenuItem($title)
+    foreach ($entry in $entries) {
+        $child = $top.DropDownItems.Add($entry[0])
+        $child.Add_Click($entry[1])
+    }
+    [void]$menu.Items.Add($top)
+}
+Add-Menu "&Files" @(@("Copy  (F5)", { Start-Transfer $false }), @("Move  (F6)", { Start-Transfer $true }),
+    @("Zip  (F9)", { Start-Zip }), @("New folder  (F7)", { New-Folder }), @("Exit  (Alt+F4)", { $script:form.Close() }))
+Add-Menu "&Mark" @(@("Mark all", { Set-Marks $true }), @("Unmark all", { Set-Marks $false }))
+Add-Menu "&Show" @(, @("Refresh  (F2)", { Update-Panes }))
+Add-Menu "&Help" @(, @("Keys", { Show-Message "Enter open, Backspace up, Tab other side.`nInsert or right-click marks a file.`nF3 view, F4 edit, F5 copy, F6 move, F7 new folder, F9 zip, Esc cancel." }))
+$form.Controls.Add($menu)
+$form.MainMenuStrip = $menu
+
+# Options, queue, status and the function key bar, from top to bottom
+$options = New-Object System.Windows.Forms.FlowLayoutPanel
+$options.Dock = "Bottom"
+$options.AutoSize = $true
+$form.Controls.Add($options)
 
 function New-Checkbox($text) {
     $box = New-Object System.Windows.Forms.CheckBox
     $box.Text = $text
     $box.AutoSize = $true
-    $box.Margin = New-Object System.Windows.Forms.Padding(12, 8, 0, 0)
-    $bottom.Controls.Add($box)
+    $box.Margin = New-Object System.Windows.Forms.Padding(8, 5, 8, 0)
+    $options.Controls.Add($box)
     $box
 }
 
-$copyButton = New-Button "F5 Copy" { Start-Transfer $false }
-$moveButton = New-Button "F6 Move" { Start-Transfer $true }
-$folderButton = New-Button "F7 New folder" { New-Folder }
-$refreshButton = New-Button "F2 Refresh" { Update-Panes }
-$script:cancelButton = New-Button "Esc Cancel" { Request-Cancel }
-$cancelButton.Enabled = $false
-
-$script:newerBox = New-Checkbox "Keep newer files at destination"
+$script:newerBox = New-Checkbox "Copy only if newer"
+$newerBox.Checked = $true
 $script:mirrorBox = New-Checkbox "Mirror folders on copy (deletes extras)"
 $script:logBox = New-Checkbox "Write log file"
-
-$status = New-Object System.Windows.Forms.StatusStrip
-$script:statusLabel = New-Object System.Windows.Forms.ToolStripStatusLabel
-$statusLabel.Spring = $true
-$statusLabel.TextAlign = "MiddleLeft"
-$statusLabel.Text = "Double-click a folder to open it. Tick or highlight items, then Copy or Move to the other side."
-$script:progress = New-Object System.Windows.Forms.ToolStripProgressBar
-$progress.Style = "Marquee"
-$progress.Visible = $false
-[void]$status.Items.Add($statusLabel)
-[void]$status.Items.Add($progress)
-$form.Controls.Add($status)
+$script:cancelButton = New-Object System.Windows.Forms.Button
+$cancelButton.Text = "Esc Cancel"
+$cancelButton.AutoSize = $true
+$cancelButton.Enabled = $false
+$cancelButton.Add_Click({ Request-Cancel })
+$options.Controls.Add($cancelButton)
 
 $script:queueBox = New-Object System.Windows.Forms.ListBox
 $queueBox.Dock = "Bottom"
@@ -574,7 +878,43 @@ $queueBox.Visible = $false
 $queueBox.Add_DoubleClick({ Remove-Queued $this.SelectedIndex })
 $form.Controls.Add($queueBox)
 
-# The panes fill whatever the bottom bars leave
+$status = New-Object System.Windows.Forms.StatusStrip
+$status.SizingGrip = $false
+$script:statusLabel = New-Object System.Windows.Forms.ToolStripStatusLabel
+$statusLabel.Spring = $true
+$statusLabel.TextAlign = "MiddleLeft"
+$statusLabel.Text = "Ready"
+$script:progress = New-Object System.Windows.Forms.ToolStripProgressBar
+$progress.Style = "Marquee"
+$progress.Size = New-Object System.Drawing.Size(220, 16)
+$progress.Visible = $false
+[void]$status.Items.Add($statusLabel)
+[void]$status.Items.Add($progress)
+$form.Controls.Add($status)
+
+$keys = New-Object System.Windows.Forms.TableLayoutPanel
+$keys.Dock = "Bottom"
+$keys.Height = 30
+$keys.RowCount = 1
+$functions = @(
+    @("F3 View", { Open-Item $script:active }), @("F4 Edit", { Edit-File }), @("F5 Copy", { Start-Transfer $false }),
+    @("F6 Move", { Start-Transfer $true }), @("F7 NewFolder", { New-Folder }), @("F9 Zip", { Start-Zip }),
+    @("Alt+F4 Exit", { $script:form.Close() }))
+$keys.ColumnCount = $functions.Count
+foreach ($entry in $functions) {
+    [void]$keys.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle("Percent", (100 / $functions.Count))))
+    $button = New-Object System.Windows.Forms.Button
+    $button.Text = $entry[0]
+    $button.Dock = "Fill"
+    $button.Margin = New-Object System.Windows.Forms.Padding(0)
+    $button.FlatStyle = "Flat"
+    $button.FlatAppearance.BorderColor = [System.Drawing.SystemColors]::ControlDark
+    $button.Add_Click($entry[1])
+    $keys.Controls.Add($button)
+}
+$form.Controls.Add($keys)
+
+# The panes fill whatever the bars leave
 $layout.BringToFront()
 
 $script:timer = New-Object System.Windows.Forms.Timer
@@ -582,11 +922,15 @@ $timer.Interval = 200
 $timer.Add_Tick({ Step-Transfer })
 
 $form.Add_KeyDown({
+    if ($_.Alt) { return }
     switch ($_.KeyCode) {
         "F2" { Update-Panes }
+        "F3" { Open-Item $script:active }
+        "F4" { Edit-File }
         "F5" { Start-Transfer $false }
         "F6" { Start-Transfer $true }
         "F7" { New-Folder }
+        "F9" { Start-Zip }
         "Escape" { Request-Cancel }
         default { return }
     }
@@ -600,10 +944,18 @@ $form.Add_FormClosing({
     }
 })
 
+# The name column takes the space the other columns leave
+function Set-Columns {
+    foreach ($p in $script:panes) {
+        $p.List.Columns[0].Width = [math]::Max(150, $p.List.ClientSize.Width - 50 - 90 - 115 - 45 - 4)
+    }
+}
+$form.Add_Resize({ Set-Columns })
+
 $start = $env:USERPROFILE
 Open-Folder $panes[0] $start
 Open-Folder $panes[1] $start
 Set-ActivePane $panes[0]
 
-$form.Add_Shown({ $form.Activate(); [void]$script:panes[0].List.Focus() })
+$form.Add_Shown({ $form.Activate(); Set-Columns; [void]$script:panes[0].List.Focus() })
 if (-not $NoShow) { [void]$form.ShowDialog() }
