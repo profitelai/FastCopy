@@ -4,6 +4,8 @@
 
 Forget about waiting hours for your files to copy. Pick your files, press F5 and carry on working. Nothing to install.
 
+![FastCopy window copying 47 GB, showing 44% done, speed, time left and a queued copy](docs/screenshot.webp)
+
 ## Why FastCopy
 
 Copying 1,000,000 files with File Explorer can take hours. With FastCopy, the copy runs at the peak of your hard drive's bandwidth. No more slow copies crawling at 50 KB/s.
