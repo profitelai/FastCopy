@@ -9,6 +9,8 @@ Add-Type -AssemblyName Microsoft.VisualBasic
 $script:jobs = New-Object System.Collections.Queue
 $script:process = $null
 $script:busy = $false
+$script:current = $null
+$script:waiting = New-Object System.Collections.ArrayList
 
 function Show-Message($text) {
     [void][System.Windows.Forms.MessageBox]::Show($text, "FastCopy", "OK", "Information")
@@ -117,9 +119,25 @@ function Get-OtherPane {
 
 function Update-Panes {
     foreach ($p in $script:panes) {
-        $path = $p.Path
+        $list = $p.List
+        $ticked = @($list.CheckedItems | ForEach-Object { $_.Tag.Name })
+        $marked = @($list.SelectedItems | Where-Object { $_.Tag } | ForEach-Object { $_.Tag.Name })
+        $focus = if ($list.FocusedItem -and $list.FocusedItem.Tag) { $list.FocusedItem.Tag.Name }
+        $top = if ($list.TopItem) { $list.TopItem.Index } else { 0 }
+
+        $before = $p.Path
+        $path = $before
         while ($path -and -not (Test-Path -LiteralPath $path)) { $path = Split-Path $path -Parent }
-        if ($path) { Open-Folder $p $path }
+        if (-not $path) { continue }
+        Open-Folder $p $path $focus
+        if ($p.Path -ne $before) { continue }
+
+        foreach ($item in $list.Items) {
+            if (-not $item.Tag) { continue }
+            if ($ticked -contains $item.Tag.Name) { $item.Checked = $true }
+            if ($marked -contains $item.Tag.Name) { $item.Selected = $true }
+        }
+        if ($top -lt $list.Items.Count) { $list.TopItem = $list.Items[$top] }
     }
 }
 
@@ -139,50 +157,94 @@ function Test-SameFolder($a, $b) {
     }
 }
 
-function Start-Transfer([bool]$move) {
-    if ($script:busy) { return }
-    $verb = if ($move) { "Move" } else { "Copy" }
-    $items = @(Get-ChosenItems $script:active)
-    $source = $script:active.Path
-    $destination = (Get-OtherPane).Path
-
-    if (-not $items.Count) { Show-Message "Tick or highlight the files or folders first."; return }
-    if (-not (Test-Path -LiteralPath $destination)) { Show-Message "The destination folder does not exist."; return }
-    if ($source.TrimEnd('\') -eq $destination.TrimEnd('\') -or (Test-SameFolder $source $destination)) {
-        Show-Message "Both panes show the same folder. Open a different folder in the other pane."
-        return
+# Returns why a transfer cannot run, or nothing when it can
+function Get-Problem($t) {
+    if (-not (Test-Path -LiteralPath $t.Destination)) { return "The destination folder does not exist." }
+    if ($t.Source.TrimEnd('\') -eq $t.Destination.TrimEnd('\') -or (Test-SameFolder $t.Source $t.Destination)) {
+        return "Both panes show the same folder. Open a different folder in the other pane."
     }
-    foreach ($item in $items) {
+    foreach ($item in $t.Items) {
+        if (-not (Test-Path -LiteralPath $item.FullName)) { return "'$($item.Name)' is no longer in $($t.Source)." }
         if (-not $item.PSIsContainer) { continue }
         if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
-            Show-Message "'$($item.Name)' is a link to another folder. Open it and choose what is inside instead."
-            return
+            return "'$($item.Name)' is a link to another folder. Open it and choose what is inside instead."
         }
         $inside = $item.FullName.TrimEnd('\') + '\'
-        if (($destination.TrimEnd('\') + '\').StartsWith($inside, [System.StringComparison]::OrdinalIgnoreCase)) {
-            Show-Message "Cannot $($verb.ToLower()) '$($item.Name)' into itself."
-            return
+        if (($t.Destination.TrimEnd('\') + '\').StartsWith($inside, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return "Cannot $($t.Verb.ToLower()) '$($item.Name)' into itself."
         }
     }
+}
 
-    $mirror = (-not $move) -and $script:mirrorBox.Checked -and @($items | Where-Object { $_.PSIsContainer }).Count
-    $existing = @($items | Where-Object { Test-Path -LiteralPath (Join-Path $destination $_.Name) }).Count
+# Asks for confirmation, then runs the transfer now or adds it to the queue
+function Start-Transfer([bool]$move) {
+    $pane = $script:active
+    $items = @(Get-ChosenItems $pane)
+    if (-not $items.Count) { Show-Message "Tick or highlight the files or folders first."; return }
+
+    $t = [pscustomobject]@{
+        Verb = if ($move) { "Move" } else { "Copy" }
+        Move = $move
+        Items = $items
+        Source = $pane.Path
+        Destination = (Get-OtherPane).Path
+        Mirror = (-not $move) -and $script:mirrorBox.Checked -and @($items | Where-Object { $_.PSIsContainer }).Count
+        Newer = $script:newerBox.Checked
+        Log = $script:logBox.Checked
+        Title = ""
+    }
+    $problem = Get-Problem $t
+    if ($problem) { Show-Message $problem; return }
+
+    # A name also counts as existing when an earlier transfer is about to put it there
+    $pending = @(@($script:current) + @($script:waiting) | Where-Object { $_ -and $_.Destination -eq $t.Destination } |
+        ForEach-Object { $_.Items } | ForEach-Object { $_.Name })
+    $existing = @($items | Where-Object {
+        ($pending -contains $_.Name) -or (Test-Path -LiteralPath (Join-Path $t.Destination $_.Name)) }).Count
     $names = ($items | Select-Object -First 8 | ForEach-Object { "  " + $_.Name }) -join "`n"
     if ($items.Count -gt 8) { $names += "`n  ... and $($items.Count - 8) more" }
-    $question = "$verb $($items.Count) item(s):`n$names`n`nTo: $destination"
+    $question = "$($t.Verb) $($items.Count) item(s):`n$names`n`nTo: $($t.Destination)"
     if ($existing) { $question += "`n`n$existing already exist there. Files with the same name will be overwritten." }
-    if ($mirror) { $question += "`n`nMIRROR IS ON: files inside the destination folders that are not in the source will be DELETED." }
+    if ($t.Mirror) { $question += "`n`nMIRROR IS ON: files inside the destination folders that are not in the source will be DELETED." }
+    if ($script:busy) { $question += "`n`nAnother transfer is running, so this one will be added to the queue." }
     if (-not (Confirm-Action $question)) { return }
 
+    $what = if ($items.Count -eq 1) { $items[0].Name } else { "$($items.Count) items" }
+    $t.Title = "$($t.Verb) $what  ->  $($t.Destination)"
+    [void]$script:waiting.Add($t)
+
+    # Clear the selection so the next one starts fresh
+    foreach ($item in @($pane.List.CheckedItems)) { $item.Checked = $false }
+    $pane.List.SelectedItems.Clear()
+
+    if ($script:busy) { Update-Queue } else { Start-NextTransfer }
+}
+
+function Start-NextTransfer {
+    while ($script:waiting.Count) {
+        $t = $script:waiting[0]
+        $script:waiting.RemoveAt(0)
+        # Folders may have changed while this one waited
+        $problem = Get-Problem $t
+        if ($problem) { Show-Message "Skipped: $($t.Title)`n`n$problem"; continue }
+        Invoke-Transfer $t
+        return
+    }
+    $script:current = $null
+    Set-Busy $false
+}
+
+function Invoke-Transfer($t) {
+    $script:current = $t
     $script:jobs.Clear()
     $script:failures = 0
-    $script:moving = $move
     $script:moved = @()
     $script:logFile = $null
+    $move = $t.Move
 
     $common = @("/MT:16", "/R:2", "/W:2", "/NP", "/NFL", "/NDL", "/XJ")
-    if ($script:newerBox.Checked) { $common += "/XO" }
-    if ($script:logBox.Checked) {
+    if ($t.Newer) { $common += "/XO" }
+    if ($t.Log) {
         $logDir = Join-Path $PSScriptRoot "logs"
         New-Item -ItemType Directory -Path $logDir -Force | Out-Null
         $script:logFile = Join-Path $logDir ("copy_log_{0}.log" -f (Get-Date -Format "yyyyMMdd_HHmmss"))
@@ -190,12 +252,12 @@ function Start-Transfer([bool]$move) {
     }
 
     $files = @()
-    foreach ($item in $items) {
-        $target = Join-Path $destination $item.Name
+    foreach ($item in $t.Items) {
+        $target = Join-Path $t.Destination $item.Name
 
         # Moving on the same drive is only a rename, so do it at once when nothing is in the way
         if ($move -and -not (Test-Path -LiteralPath $target) -and
-            [System.IO.Path]::GetPathRoot($source) -eq [System.IO.Path]::GetPathRoot($destination)) {
+            [System.IO.Path]::GetPathRoot($t.Source) -eq [System.IO.Path]::GetPathRoot($t.Destination)) {
             try {
                 if ($item.PSIsContainer) { [System.IO.Directory]::Move($item.FullName, $target) }
                 else { [System.IO.File]::Move($item.FullName, $target) }
@@ -207,7 +269,7 @@ function Start-Transfer([bool]$move) {
         if ($item.PSIsContainer) {
             $extra = @("/E")
             if ($move) { $extra += "/MOVE", "/IS", "/IT" }
-            if ($mirror) { $extra += "/MIR" }
+            if ($t.Mirror) { $extra += "/MIR" }
             $script:jobs.Enqueue((@((Format-Arg $item.FullName), (Format-Arg $target)) + $extra + $common) -join " ")
         } else {
             $files += $item.Name
@@ -216,7 +278,7 @@ function Start-Transfer([bool]$move) {
 
     # Files go to robocopy in batches that fit on one command line
     $extra = if ($move) { @("/MOV", "/IS", "/IT") } else { @() }
-    $head = (Format-Arg $source) + " " + (Format-Arg $destination)
+    $head = (Format-Arg $t.Source) + " " + (Format-Arg $t.Destination)
     $batch = @()
     $length = 0
     foreach ($name in $files) {
@@ -230,7 +292,6 @@ function Start-Transfer([bool]$move) {
     }
     if ($batch.Count) { $script:jobs.Enqueue((@($head) + $batch + $extra + $common) -join " ") }
 
-    $script:verb = $verb
     $script:total = $script:jobs.Count
     $script:started = Get-Date
     Set-Busy $true
@@ -246,7 +307,7 @@ function Start-NextJob {
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $script:process = [System.Diagnostics.Process]::Start($info)
-    $script:statusLabel.Text = "$($script:verb): step $($script:total - $script:jobs.Count) of $($script:total)..."
+    Update-Queue
 }
 
 function Step-Transfer {
@@ -258,53 +319,86 @@ function Step-Transfer {
         if ($script:process) { return }
     }
     $script:timer.Stop()
+    $done = $script:current
     $seconds = "{0:N1}" -f ((Get-Date) - $script:started).TotalSeconds
     $left = @($script:moved | Where-Object { Test-Path -LiteralPath $_ }).Count
-    Set-Busy $false
-    Update-Panes
-
+    $result = "$($done.Verb) done in $seconds s"
+    $warning = $null
     if ($script:failures) {
-        $result = "$($script:verb) finished with errors."
+        $result = "$($done.Verb) finished with errors."
         if ($script:logFile) { $result += " Details: $($script:logFile)" }
         else { $result += " Tick 'Write log file' and repeat to see details." }
-        $script:statusLabel.Text = $result
-        Show-Message $result
+        $warning = "$($done.Title)`n`n$result"
     } elseif ($left) {
-        $script:statusLabel.Text = "Move done in $seconds s, but $left item(s) still have content in the source."
-        Show-Message $script:statusLabel.Text
-    } else {
-        $script:statusLabel.Text = "$($script:verb) done in $seconds s"
+        $result = "Move done in $seconds s, but $left item(s) still have content in the source."
+        $warning = "$($done.Title)`n`n$result"
     }
+
+    # Start the next one before any message box, so the queue does not wait for a click
+    Start-NextTransfer
+    Update-Panes
+    if (-not $script:busy) { $script:statusLabel.Text = $result }
+    if ($warning) { Show-Message $warning }
+}
+
+function Update-Queue {
+    $script:queueBox.BeginUpdate()
+    $script:queueBox.Items.Clear()
+    if ($script:current) { [void]$script:queueBox.Items.Add("Running:  $($script:current.Title)") }
+    foreach ($t in $script:waiting) { [void]$script:queueBox.Items.Add("Waiting:  $($t.Title)") }
+    $script:queueBox.EndUpdate()
+    if ($script:current) {
+        $step = $script:total - $script:jobs.Count
+        $script:statusLabel.Text = "$($script:current.Verb): step $step of $($script:total), $($script:waiting.Count) waiting..."
+    }
+}
+
+function Remove-Queued($index) {
+    # Row 0 is the running transfer; Cancel stops that one
+    if ($index -lt 1 -or $index -gt $script:waiting.Count) { return }
+    $t = $script:waiting[$index - 1]
+    if (-not (Confirm-Action "Remove from the queue?`n`n$($t.Title)")) { return }
+    # The queue can move on while the question is open
+    if ($script:waiting.Contains($t)) { $script:waiting.Remove($t); Update-Queue }
 }
 
 function Stop-Transfer {
     if (-not $script:busy) { return }
-    $script:jobs.Clear()
     $script:timer.Stop()
+    $script:jobs.Clear()
+    $script:waiting.Clear()
     if ($script:process -and -not $script:process.HasExited) {
         $script:process.Kill()
         $script:process.WaitForExit()
     }
+    $script:current = $null
     Set-Busy $false
     Update-Panes
     $script:statusLabel.Text = "Cancelled. Some files may be only partly copied; run it again to finish."
+}
+
+function Request-Cancel {
+    if (-not $script:busy) { return }
+    $text = "Cancel the running transfer?"
+    if ($script:waiting.Count) { $text = "Cancel the running transfer and the $($script:waiting.Count) waiting in the queue?" }
+    if (Confirm-Action $text) { Stop-Transfer }
 }
 
 function Set-Busy([bool]$busy) {
     $script:busy = $busy
     $script:progress.Visible = $busy
     $script:cancelButton.Enabled = $busy
-    foreach ($b in $script:actionButtons) { $b.Enabled = -not $busy }
+    $script:queueBox.Visible = $busy
+    Update-Queue
 }
 
 function New-Folder {
-    if ($script:busy) { return }
     $name = [Microsoft.VisualBasic.Interaction]::InputBox("Name of the new folder:", "New folder", "").Trim()
     if (-not $name) { return }
     if ($name.IndexOfAny([System.IO.Path]::GetInvalidFileNameChars()) -ge 0) { Show-Message "That name has characters Windows does not allow."; return }
     try {
         New-Item -ItemType Directory -Path (Join-Path $script:active.Path $name) -ErrorAction Stop | Out-Null
-        Open-Folder $script:active $script:active.Path $name
+        Update-Panes
     } catch {
         Show-Message "Cannot create folder:`n$($_.Exception.Message)"
     }
@@ -454,9 +548,8 @@ $copyButton = New-Button "F5 Copy" { Start-Transfer $false }
 $moveButton = New-Button "F6 Move" { Start-Transfer $true }
 $folderButton = New-Button "F7 New folder" { New-Folder }
 $refreshButton = New-Button "F2 Refresh" { Update-Panes }
-$script:cancelButton = New-Button "Esc Cancel" { Stop-Transfer }
+$script:cancelButton = New-Button "Esc Cancel" { Request-Cancel }
 $cancelButton.Enabled = $false
-$script:actionButtons = @($copyButton, $moveButton, $folderButton, $refreshButton)
 
 $script:newerBox = New-Checkbox "Keep newer files at destination"
 $script:mirrorBox = New-Checkbox "Mirror folders on copy (deletes extras)"
@@ -474,6 +567,13 @@ $progress.Visible = $false
 [void]$status.Items.Add($progress)
 $form.Controls.Add($status)
 
+$script:queueBox = New-Object System.Windows.Forms.ListBox
+$queueBox.Dock = "Bottom"
+$queueBox.Height = 70
+$queueBox.Visible = $false
+$queueBox.Add_DoubleClick({ Remove-Queued $this.SelectedIndex })
+$form.Controls.Add($queueBox)
+
 # The panes fill whatever the bottom bars leave
 $layout.BringToFront()
 
@@ -483,11 +583,11 @@ $timer.Add_Tick({ Step-Transfer })
 
 $form.Add_KeyDown({
     switch ($_.KeyCode) {
-        "F2" { if (-not $script:busy) { Update-Panes } }
+        "F2" { Update-Panes }
         "F5" { Start-Transfer $false }
         "F6" { Start-Transfer $true }
         "F7" { New-Folder }
-        "Escape" { Stop-Transfer }
+        "Escape" { Request-Cancel }
         default { return }
     }
     $_.Handled = $true
@@ -495,7 +595,7 @@ $form.Add_KeyDown({
 
 $form.Add_FormClosing({
     if ($script:busy) {
-        if (Confirm-Action "A transfer is still running. Cancel it and close?") { Stop-Transfer }
+        if (Confirm-Action "Transfers are still running or waiting. Cancel them and close?") { Stop-Transfer }
         else { $_.Cancel = $true }
     }
 })
