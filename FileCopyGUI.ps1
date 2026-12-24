@@ -1,326 +1,509 @@
-﻿# File Copy GUI - Total Commander Style
-# Simple visual interface for file copying
+﻿# FastCopy - two-pane file copy and move window (robocopy, 16 threads)
+param([switch]$NoShow)   # -NoShow builds the window without opening it (used for testing)
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName Microsoft.VisualBasic
+[System.Windows.Forms.Application]::EnableVisualStyles()
 
-# Create main form
-$form = New-Object System.Windows.Forms.Form
-$form.Text = "File Copy Manager - Total Commander Style"
-$form.Size = New-Object System.Drawing.Size(1000, 700)
-$form.StartPosition = "CenterScreen"
-$form.FormBorderStyle = "FixedDialog"
-$form.MaximizeBox = $false
+$script:jobs = New-Object System.Collections.Queue
+$script:process = $null
+$script:busy = $false
 
-# Create main panel
-$mainPanel = New-Object System.Windows.Forms.Panel
-$mainPanel.Dock = "Fill"
-$mainPanel.Padding = New-Object System.Windows.Forms.Padding(10)
-$form.Controls.Add($mainPanel)
+function Show-Message($text) {
+    [void][System.Windows.Forms.MessageBox]::Show($text, "FastCopy", "OK", "Information")
+}
 
-# Create top panel for buttons
-$topPanel = New-Object System.Windows.Forms.Panel
-$topPanel.Height = 50
-$topPanel.Dock = "Top"
-$mainPanel.Controls.Add($topPanel)
+function Confirm-Action($text) {
+    [System.Windows.Forms.MessageBox]::Show($text, "FastCopy", "OKCancel", "Question") -eq "OK"
+}
 
-# Create copy button
-$copyButton = New-Object System.Windows.Forms.Button
-$copyButton.Text = "COPY"
-$copyButton.Size = New-Object System.Drawing.Size(100, 40)
-$copyButton.Location = New-Object System.Drawing.Point(450, 5)
-$copyButton.BackColor = [System.Drawing.Color]::LightGreen
-$copyButton.Font = New-Object System.Drawing.Font("Arial", 10, [System.Drawing.FontStyle]::Bold)
-$topPanel.Controls.Add($copyButton)
+function Format-Size([long]$bytes) {
+    if ($bytes -ge 1GB) { return "{0:N2} GB" -f ($bytes / 1GB) }
+    if ($bytes -ge 1MB) { return "{0:N2} MB" -f ($bytes / 1MB) }
+    if ($bytes -ge 1KB) { return "{0:N1} KB" -f ($bytes / 1KB) }
+    "$bytes B"
+}
 
-# Create status label
-$statusLabel = New-Object System.Windows.Forms.Label
-$statusLabel.Text = "Ready to copy files..."
-$statusLabel.Size = New-Object System.Drawing.Size(200, 20)
-$statusLabel.Location = New-Object System.Drawing.Point(10, 15)
-$topPanel.Controls.Add($statusLabel)
+# Quote a path for robocopy; a trailing backslash must be doubled or it swallows the closing quote
+function Format-Arg($value) { '"' + ($value -replace '(\\+)$', '$1$1') + '"' }
 
-# Create middle panel for file browsers
-$middlePanel = New-Object System.Windows.Forms.Panel
-$middlePanel.Dock = "Fill"
-$middlePanel.Padding = New-Object System.Windows.Forms.Padding(5)
-$mainPanel.Controls.Add($middlePanel)
+# ---------------- Panes ----------------
 
-# Create left panel (source)
-$leftPanel = New-Object System.Windows.Forms.Panel
-$leftPanel.Width = 480
-$leftPanel.Dock = "Left"
-$leftPanel.BorderStyle = "FixedSingle"
-$middlePanel.Controls.Add($leftPanel)
-
-# Left panel title
-$leftTitle = New-Object System.Windows.Forms.Label
-$leftTitle.Text = "SOURCE (Left Side)"
-$leftTitle.Size = New-Object System.Drawing.Size(200, 20)
-$leftTitle.Location = New-Object System.Drawing.Point(10, 5)
-$leftTitle.Font = New-Object System.Drawing.Font("Arial", 10, [System.Drawing.FontStyle]::Bold)
-$leftTitle.ForeColor = [System.Drawing.Color]::Blue
-$leftPanel.Controls.Add($leftTitle)
-
-# Left path textbox
-$leftPathBox = New-Object System.Windows.Forms.TextBox
-$leftPathBox.Size = New-Object System.Drawing.Size(350, 25)
-$leftPathBox.Location = New-Object System.Drawing.Point(10, 30)
-$leftPathBox.Text = "C:\Projects"
-$leftPanel.Controls.Add($leftPathBox)
-
-# Left browse button
-$leftBrowseButton = New-Object System.Windows.Forms.Button
-$leftBrowseButton.Text = "Browse..."
-$leftBrowseButton.Size = New-Object System.Drawing.Size(80, 25)
-$leftBrowseButton.Location = New-Object System.Drawing.Point(370, 30)
-$leftPanel.Controls.Add($leftBrowseButton)
-
-# Left file list
-$leftFileList = New-Object System.Windows.Forms.ListBox
-$leftFileList.Size = New-Object System.Drawing.Size(460, 400)
-$leftFileList.Location = New-Object System.Drawing.Point(10, 65)
-$leftFileList.SelectionMode = "MultiExtended"
-$leftPanel.Controls.Add($leftFileList)
-
-# Create right panel (destination)
-$rightPanel = New-Object System.Windows.Forms.Panel
-$rightPanel.Width = 480
-$rightPanel.Dock = "Right"
-$rightPanel.BorderStyle = "FixedSingle"
-$middlePanel.Controls.Add($rightPanel)
-
-# Right panel title
-$rightTitle = New-Object System.Windows.Forms.Label
-$rightTitle.Text = "DESTINATION (Right Side)"
-$rightTitle.Size = New-Object System.Drawing.Size(200, 20)
-$rightTitle.Location = New-Object System.Drawing.Point(10, 5)
-$rightTitle.Font = New-Object System.Drawing.Font("Arial", 10, [System.Drawing.FontStyle]::Bold)
-$rightTitle.ForeColor = [System.Drawing.Color]::Red
-$rightPanel.Controls.Add($rightTitle)
-
-# Right path textbox
-$rightPathBox = New-Object System.Windows.Forms.TextBox
-$rightPathBox.Size = New-Object System.Drawing.Size(350, 25)
-$rightPathBox.Location = New-Object System.Drawing.Point(10, 30)
-$rightPathBox.Text = "F:\Projects"
-$rightPanel.Controls.Add($rightPathBox)
-
-# Right browse button
-$rightBrowseButton = New-Object System.Windows.Forms.Button
-$rightBrowseButton.Text = "Browse..."
-$rightBrowseButton.Size = New-Object System.Drawing.Size(80, 25)
-$rightBrowseButton.Location = New-Object System.Drawing.Point(370, 30)
-$rightPanel.Controls.Add($rightBrowseButton)
-
-# Right file list
-$rightFileList = New-Object System.Windows.Forms.ListBox
-$rightFileList.Size = New-Object System.Drawing.Size(460, 400)
-$rightFileList.Location = New-Object System.Drawing.Point(10, 65)
-$rightFileList.SelectionMode = "MultiExtended"
-$rightPanel.Controls.Add($rightFileList)
-
-# Create bottom panel for options
-$bottomPanel = New-Object System.Windows.Forms.Panel
-$bottomPanel.Height = 100
-$bottomPanel.Dock = "Bottom"
-$bottomPanel.BorderStyle = "FixedSingle"
-$mainPanel.Controls.Add($bottomPanel)
-
-# Copy options
-$mirrorCheckbox = New-Object System.Windows.Forms.CheckBox
-$mirrorCheckbox.Text = "Mirror (delete extra files in destination)"
-$mirrorCheckbox.Size = New-Object System.Drawing.Size(300, 20)
-$mirrorCheckbox.Location = New-Object System.Drawing.Point(10, 10)
-$bottomPanel.Controls.Add($mirrorCheckbox)
-
-$incrementalCheckbox = New-Object System.Windows.Forms.CheckBox
-$incrementalCheckbox.Text = "Incremental (only new/changed files)"
-$incrementalCheckbox.Size = New-Object System.Drawing.Size(300, 20)
-$incrementalCheckbox.Location = New-Object System.Drawing.Point(10, 35)
-$bottomPanel.Controls.Add($incrementalCheckbox)
-
-$logCheckbox = New-Object System.Windows.Forms.CheckBox
-$logCheckbox.Text = "Create log file"
-$logCheckbox.Size = New-Object System.Drawing.Size(150, 20)
-$logCheckbox.Location = New-Object System.Drawing.Point(10, 60)
-$logCheckbox.Checked = $true
-$bottomPanel.Controls.Add($logCheckbox)
-
-# Progress bar
-$progressBar = New-Object System.Windows.Forms.ProgressBar
-$progressBar.Size = New-Object System.Drawing.Size(400, 20)
-$progressBar.Location = New-Object System.Drawing.Point(200, 10)
-$progressBar.Visible = $false
-$bottomPanel.Controls.Add($progressBar)
-
-# Dock the middle panel last so it does not cover the COPY button
-$middlePanel.BringToFront()
-
-# Functions
-function Load-Directory {
-    param($path, $listBox)
-    
+function Open-Folder($pane, $path, $focusName) {
     try {
-        $listBox.Items.Clear()
-        
-        if (Test-Path $path) {
-            # Add parent directory
-            $parent = Split-Path $path -Parent
-            if ($parent -and $parent -ne $path) {
-                $listBox.Items.Add("[DIR] ..")
-            }
-            
-            # Add directories
-            Get-ChildItem $path -Directory | ForEach-Object {
-                $listBox.Items.Add("[DIR] $($_.Name)")
-            }
-            
-            # Add files
-            Get-ChildItem $path -File | ForEach-Object {
-                $size = if ($_.Length -gt 1GB) { "{0:N2} GB" -f ($_.Length / 1GB) }
-                       elseif ($_.Length -gt 1MB) { "{0:N2} MB" -f ($_.Length / 1MB) }
-                       elseif ($_.Length -gt 1KB) { "{0:N2} KB" -f ($_.Length / 1KB) }
-                       else { "$($_.Length) B" }
-                $listBox.Items.Add("[FILE] $($_.Name) ($size)")
-            }
-        } else {
-            $listBox.Items.Add("[ERROR] Path not found: $path")
-        }
+        if ($path -match '^[A-Za-z]:$') { $path += "\" }
+        $full = (Get-Item -LiteralPath $path -Force -ErrorAction Stop).FullName
+        $entries = @(Get-ChildItem -LiteralPath $full -ErrorAction Stop |
+            Sort-Object @{ Expression = { -not $_.PSIsContainer } }, Name)
     } catch {
-        $listBox.Items.Add("[ERROR] Error loading directory: $($_.Exception.Message)")
+        Show-Message "Cannot open folder:`n$path`n`n$($_.Exception.Message)"
+        $pane.PathBox.Text = $pane.Path
+        return
+    }
+
+    $pane.Path = $full
+    $pane.PathBox.Text = $full
+    $list = $pane.List
+    $list.BeginUpdate()
+    $list.Items.Clear()
+
+    if (Split-Path $full -Parent) {
+        $up = $list.Items.Add("[..]")
+        $up.Tag = $null
+    }
+    foreach ($entry in $entries) {
+        if ($entry.PSIsContainer) {
+            $item = $list.Items.Add("[$($entry.Name)]")
+            [void]$item.SubItems.Add("<DIR>")
+            $item.Font = $script:boldFont
+        } else {
+            $item = $list.Items.Add($entry.Name)
+            [void]$item.SubItems.Add((Format-Size $entry.Length))
+        }
+        [void]$item.SubItems.Add($entry.LastWriteTime.ToString("yyyy-MM-dd HH:mm"))
+        $item.Tag = $entry
+    }
+    $list.EndUpdate()
+
+    if ($list.Items.Count) {
+        $target = $list.Items[0]
+        foreach ($item in $list.Items) {
+            if ($item.Tag -and $item.Tag.Name -eq $focusName) { $target = $item; break }
+        }
+        $target.Selected = $true
+        $target.Focused = $true
+        $target.EnsureVisible()
+    }
+    $root = [System.IO.Path]::GetPathRoot($full)
+    $index = $pane.Drive.Items.IndexOf($root.ToUpper())
+    if ($pane.Drive.SelectedIndex -ne $index) { $pane.Drive.SelectedIndex = $index }
+}
+
+function Open-Parent($pane) {
+    $parent = Split-Path $pane.Path -Parent
+    if ($parent) { Open-Folder $pane $parent (Split-Path $pane.Path -Leaf) }
+}
+
+function Open-Item($pane) {
+    $item = $pane.List.FocusedItem
+    if (-not $item) { return }
+    if (-not $item.Tag) { Open-Parent $pane }
+    elseif ($item.Tag.PSIsContainer) { Open-Folder $pane $item.Tag.FullName }
+    else {
+        try { Start-Process -FilePath $item.Tag.FullName -ErrorAction Stop }
+        catch { Show-Message "Cannot open file:`n$($_.Exception.Message)" }
     }
 }
 
-function Browse-Folder {
-    param($textBox)
-    
-    $folderBrowser = New-Object System.Windows.Forms.FolderBrowserDialog
-    $folderBrowser.Description = "Select folder"
-    $folderBrowser.SelectedPath = $textBox.Text
-    
-    if ($folderBrowser.ShowDialog() -eq "OK") {
-        $textBox.Text = $folderBrowser.SelectedPath
+# Ticked items win; with nothing ticked, the highlighted items are used
+function Get-ChosenItems($pane) {
+    $chosen = @($pane.List.CheckedItems | Where-Object { $_.Tag })
+    if (-not $chosen.Count) { $chosen = @($pane.List.SelectedItems | Where-Object { $_.Tag }) }
+    @($chosen | ForEach-Object { $_.Tag })
+}
+
+function Set-ActivePane($pane) {
+    $script:active = $pane
+    foreach ($p in $script:panes) {
+        $on = [object]::ReferenceEquals($p, $pane)
+        $p.PathBox.BackColor = if ($on) { [System.Drawing.Color]::LightSkyBlue } else { [System.Drawing.SystemColors]::Window }
     }
 }
 
-function Start-Copy {
-    $source = $leftPathBox.Text.Trim()
-    $destination = $rightPathBox.Text.Trim()
-    
-    if (-not $source -or -not $destination) {
-        [System.Windows.Forms.MessageBox]::Show("Please select both source and destination paths!", "Error", "OK", "Error")
+function Get-OtherPane {
+    if ([object]::ReferenceEquals($script:active, $script:panes[0])) { $script:panes[1] } else { $script:panes[0] }
+}
+
+function Update-Panes {
+    foreach ($p in $script:panes) {
+        $path = $p.Path
+        while ($path -and -not (Test-Path -LiteralPath $path)) { $path = Split-Path $path -Parent }
+        if ($path) { Open-Folder $p $path }
+    }
+}
+
+# ---------------- Copy and move ----------------
+
+# True when both names lead to the same folder (junction, mapped drive, network share)
+function Test-SameFolder($a, $b) {
+    $marker = ".fastcopy-probe-" + [guid]::NewGuid().ToString("N")
+    $probe = Join-Path $b $marker
+    try {
+        [System.IO.File]::WriteAllText($probe, "")
+        return [System.IO.File]::Exists((Join-Path $a $marker))
+    } catch {
+        return $false
+    } finally {
+        if ([System.IO.File]::Exists($probe)) { [System.IO.File]::Delete($probe) }
+    }
+}
+
+function Start-Transfer([bool]$move) {
+    if ($script:busy) { return }
+    $verb = if ($move) { "Move" } else { "Copy" }
+    $items = @(Get-ChosenItems $script:active)
+    $source = $script:active.Path
+    $destination = (Get-OtherPane).Path
+
+    if (-not $items.Count) { Show-Message "Tick or highlight the files or folders first."; return }
+    if (-not (Test-Path -LiteralPath $destination)) { Show-Message "The destination folder does not exist."; return }
+    if ($source.TrimEnd('\') -eq $destination.TrimEnd('\') -or (Test-SameFolder $source $destination)) {
+        Show-Message "Both panes show the same folder. Open a different folder in the other pane."
         return
     }
-    
-    if (-not (Test-Path $source)) {
-        [System.Windows.Forms.MessageBox]::Show("Source path does not exist!", "Error", "OK", "Error")
-        return
-    }
-    
-    # Create destination if it doesn't exist
-    if (-not (Test-Path $destination)) {
-        try {
-            New-Item -ItemType Directory -Path $destination -Force | Out-Null
-        } catch {
-            [System.Windows.Forms.MessageBox]::Show("Cannot create destination directory!", "Error", "OK", "Error")
+    foreach ($item in $items) {
+        if (-not $item.PSIsContainer) { continue }
+        if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            Show-Message "'$($item.Name)' is a link to another folder. Open it and choose what is inside instead."
+            return
+        }
+        $inside = $item.FullName.TrimEnd('\') + '\'
+        if (($destination.TrimEnd('\') + '\').StartsWith($inside, [System.StringComparison]::OrdinalIgnoreCase)) {
+            Show-Message "Cannot $($verb.ToLower()) '$($item.Name)' into itself."
             return
         }
     }
-    
-    # Build robocopy command
-    $logDir = Join-Path $PSScriptRoot "logs"
-    $script:logFile = Join-Path $logDir ("copy_log_{0}.log" -f (Get-Date -Format "yyyyMMdd_HHmmss"))
-    
-    # Quote paths; a trailing backslash must be doubled or it swallows the closing quote
-    $quote = { param($p) '"' + ($p -replace '(\\+)$', '$1$1') + '"' }
-    $robocopyParams = @((& $quote $source), (& $quote $destination), "/E", "/MT:16", "/R:3", "/W:5")
-    
-    if ($mirrorCheckbox.Checked) {
-        $robocopyParams += "/MIR"
-    }
-    
-    if ($incrementalCheckbox.Checked) {
-        $robocopyParams += "/XO"
-    }
-    
-    if ($logCheckbox.Checked) {
+
+    $mirror = (-not $move) -and $script:mirrorBox.Checked -and @($items | Where-Object { $_.PSIsContainer }).Count
+    $existing = @($items | Where-Object { Test-Path -LiteralPath (Join-Path $destination $_.Name) }).Count
+    $names = ($items | Select-Object -First 8 | ForEach-Object { "  " + $_.Name }) -join "`n"
+    if ($items.Count -gt 8) { $names += "`n  ... and $($items.Count - 8) more" }
+    $question = "$verb $($items.Count) item(s):`n$names`n`nTo: $destination"
+    if ($existing) { $question += "`n`n$existing already exist there. Files with the same name will be overwritten." }
+    if ($mirror) { $question += "`n`nMIRROR IS ON: files inside the destination folders that are not in the source will be DELETED." }
+    if (-not (Confirm-Action $question)) { return }
+
+    $script:jobs.Clear()
+    $script:failures = 0
+    $script:moving = $move
+    $script:moved = @()
+    $script:logFile = $null
+
+    $common = @("/MT:16", "/R:2", "/W:2", "/NP", "/NFL", "/NDL", "/XJ")
+    if ($script:newerBox.Checked) { $common += "/XO" }
+    if ($script:logBox.Checked) {
+        $logDir = Join-Path $PSScriptRoot "logs"
         New-Item -ItemType Directory -Path $logDir -Force | Out-Null
-        $robocopyParams += "/LOG:" + (& $quote $script:logFile)
+        $script:logFile = Join-Path $logDir ("copy_log_{0}.log" -f (Get-Date -Format "yyyyMMdd_HHmmss"))
+        $common += "/LOG+:" + (Format-Arg $script:logFile)
     }
-    
-    # Show progress
-    $progressBar.Visible = $true
-    $progressBar.Style = "Marquee"
-    $copyButton.Enabled = $false
-    $statusLabel.Text = "Copying files... Please wait..."
-    
-    # Start robocopy without a console window
-    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
-    $startInfo.FileName = "robocopy.exe"
-    $startInfo.Arguments = $robocopyParams -join " "
-    $startInfo.UseShellExecute = $false
-    $startInfo.CreateNoWindow = $true
-    $script:copyStarted = Get-Date
-    $script:copyProcess = [System.Diagnostics.Process]::Start($startInfo)
-    
-    # Script scope: the tick handler runs after this function has returned
-    $script:copyTimer = New-Object System.Windows.Forms.Timer
-    $script:copyTimer.Interval = 250
-    $script:copyTimer.Add_Tick({
-        if (-not $script:copyProcess.HasExited) { return }
-        $script:copyTimer.Stop()
-        $script:copyTimer.Dispose()
-        
-        $code = $script:copyProcess.ExitCode
-        $seconds = "{0:N1}" -f ((Get-Date) - $script:copyStarted).TotalSeconds
-        $progressBar.Visible = $false
-        $copyButton.Enabled = $true
-        
-        # Robocopy exit codes: below 8 is success, 8 and above means something failed
-        if ($code -ge 8) {
-            $statusLabel.Text = "ERROR: Copy failed (exit code $code)"
-        } elseif ($code -band 1) {
-            $statusLabel.Text = "SUCCESS: Files copied in $seconds s"
+
+    $files = @()
+    foreach ($item in $items) {
+        $target = Join-Path $destination $item.Name
+
+        # Moving on the same drive is only a rename, so do it at once when nothing is in the way
+        if ($move -and -not (Test-Path -LiteralPath $target) -and
+            [System.IO.Path]::GetPathRoot($source) -eq [System.IO.Path]::GetPathRoot($destination)) {
+            try {
+                if ($item.PSIsContainer) { [System.IO.Directory]::Move($item.FullName, $target) }
+                else { [System.IO.File]::Move($item.FullName, $target) }
+                continue
+            } catch { }
+        }
+
+        if ($move) { $script:moved += $item.FullName }
+        if ($item.PSIsContainer) {
+            $extra = @("/E")
+            if ($move) { $extra += "/MOVE", "/IS", "/IT" }
+            if ($mirror) { $extra += "/MIR" }
+            $script:jobs.Enqueue((@((Format-Arg $item.FullName), (Format-Arg $target)) + $extra + $common) -join " ")
         } else {
-            $statusLabel.Text = "SUCCESS: Nothing new to copy"
+            $files += $item.Name
         }
-        Load-Directory $rightPathBox.Text $rightFileList
-        
-        if ($logCheckbox.Checked) {
-            [System.Windows.Forms.MessageBox]::Show("$($statusLabel.Text)`nLog file: $($script:logFile)", "Copy Result", "OK", "Information")
+    }
+
+    # Files go to robocopy in batches that fit on one command line
+    $extra = if ($move) { @("/MOV", "/IS", "/IT") } else { @() }
+    $head = (Format-Arg $source) + " " + (Format-Arg $destination)
+    $batch = @()
+    $length = 0
+    foreach ($name in $files) {
+        if ($batch.Count -and $length + $name.Length -gt 28000) {
+            $script:jobs.Enqueue((@($head) + $batch + $extra + $common) -join " ")
+            $batch = @()
+            $length = 0
         }
-    })
-    $script:copyTimer.Start()
+        $batch += Format-Arg $name
+        $length += $name.Length + 3
+    }
+    if ($batch.Count) { $script:jobs.Enqueue((@($head) + $batch + $extra + $common) -join " ") }
+
+    $script:verb = $verb
+    $script:total = $script:jobs.Count
+    $script:started = Get-Date
+    Set-Busy $true
+    Start-NextJob
+    $script:timer.Start()
 }
 
-# Event handlers
-$leftBrowseButton.Add_Click({
-    Browse-Folder $leftPathBox
-    Load-Directory $leftPathBox.Text $leftFileList
+function Start-NextJob {
+    if (-not $script:jobs.Count) { $script:process = $null; return }
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = "robocopy.exe"
+    $info.Arguments = $script:jobs.Dequeue()
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $script:process = [System.Diagnostics.Process]::Start($info)
+    $script:statusLabel.Text = "$($script:verb): step $($script:total - $script:jobs.Count) of $($script:total)..."
+}
+
+function Step-Transfer {
+    if ($script:process) {
+        if (-not $script:process.HasExited) { return }
+        # Robocopy exit codes: below 8 is success, 8 and above means something failed
+        if ($script:process.ExitCode -ge 8 -or $script:process.ExitCode -lt 0) { $script:failures++ }
+        Start-NextJob
+        if ($script:process) { return }
+    }
+    $script:timer.Stop()
+    $seconds = "{0:N1}" -f ((Get-Date) - $script:started).TotalSeconds
+    $left = @($script:moved | Where-Object { Test-Path -LiteralPath $_ }).Count
+    Set-Busy $false
+    Update-Panes
+
+    if ($script:failures) {
+        $result = "$($script:verb) finished with errors."
+        if ($script:logFile) { $result += " Details: $($script:logFile)" }
+        else { $result += " Tick 'Write log file' and repeat to see details." }
+        $script:statusLabel.Text = $result
+        Show-Message $result
+    } elseif ($left) {
+        $script:statusLabel.Text = "Move done in $seconds s, but $left item(s) still have content in the source."
+        Show-Message $script:statusLabel.Text
+    } else {
+        $script:statusLabel.Text = "$($script:verb) done in $seconds s"
+    }
+}
+
+function Stop-Transfer {
+    if (-not $script:busy) { return }
+    $script:jobs.Clear()
+    $script:timer.Stop()
+    if ($script:process -and -not $script:process.HasExited) {
+        $script:process.Kill()
+        $script:process.WaitForExit()
+    }
+    Set-Busy $false
+    Update-Panes
+    $script:statusLabel.Text = "Cancelled. Some files may be only partly copied; run it again to finish."
+}
+
+function Set-Busy([bool]$busy) {
+    $script:busy = $busy
+    $script:progress.Visible = $busy
+    $script:cancelButton.Enabled = $busy
+    foreach ($b in $script:actionButtons) { $b.Enabled = -not $busy }
+}
+
+function New-Folder {
+    if ($script:busy) { return }
+    $name = [Microsoft.VisualBasic.Interaction]::InputBox("Name of the new folder:", "New folder", "").Trim()
+    if (-not $name) { return }
+    if ($name.IndexOfAny([System.IO.Path]::GetInvalidFileNameChars()) -ge 0) { Show-Message "That name has characters Windows does not allow."; return }
+    try {
+        New-Item -ItemType Directory -Path (Join-Path $script:active.Path $name) -ErrorAction Stop | Out-Null
+        Open-Folder $script:active $script:active.Path $name
+    } catch {
+        Show-Message "Cannot create folder:`n$($_.Exception.Message)"
+    }
+}
+
+# ---------------- Window ----------------
+
+$script:form = New-Object System.Windows.Forms.Form
+$form.Text = "FastCopy"
+$form.Size = New-Object System.Drawing.Size(1100, 700)
+$form.MinimumSize = New-Object System.Drawing.Size(800, 450)
+$form.StartPosition = "CenterScreen"
+$form.KeyPreview = $true
+$form.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+$script:boldFont = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
+
+$layout = New-Object System.Windows.Forms.TableLayoutPanel
+$layout.Dock = "Fill"
+$layout.ColumnCount = 2
+$layout.RowCount = 1
+[void]$layout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle("Percent", 50)))
+[void]$layout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle("Percent", 50)))
+[void]$layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle("Percent", 100)))
+$form.Controls.Add($layout)
+
+function New-Pane([int]$column) {
+    $panel = New-Object System.Windows.Forms.Panel
+    $panel.Dock = "Fill"
+
+    $list = New-Object System.Windows.Forms.ListView
+    $list.Dock = "Fill"
+    $list.View = "Details"
+    $list.CheckBoxes = $true
+    $list.FullRowSelect = $true
+    $list.MultiSelect = $true
+    $list.HideSelection = $false
+    [void]$list.Columns.Add("Name", 280)
+    [void]$list.Columns.Add("Size", 90, "Right")
+    [void]$list.Columns.Add("Modified", 120)
+
+    $bar = New-Object System.Windows.Forms.Panel
+    $bar.Dock = "Top"
+    $bar.Height = 28
+
+    $pathBox = New-Object System.Windows.Forms.TextBox
+    $pathBox.Dock = "Fill"
+
+    $drive = New-Object System.Windows.Forms.ComboBox
+    $drive.Dock = "Left"
+    $drive.Width = 60
+    $drive.DropDownStyle = "DropDownList"
+    foreach ($d in [System.IO.DriveInfo]::GetDrives()) { [void]$drive.Items.Add($d.Name.ToUpper()) }
+
+    $up = New-Object System.Windows.Forms.Button
+    $up.Dock = "Right"
+    $up.Width = 50
+    $up.Text = "Up"
+
+    # The control that fills the space is added first so the docked edges are laid out before it
+    $bar.Controls.AddRange(@($pathBox, $drive, $up))
+    $panel.Controls.AddRange(@($list, $bar))
+    $layout.Controls.Add($panel, $column, 0)
+
+    $pane = [pscustomobject]@{ List = $list; PathBox = $pathBox; Drive = $drive; Path = ""; DoubleClick = $false }
+    foreach ($control in $list, $pathBox, $drive, $up) { $control.Tag = $pane }
+
+    $list.Add_Enter({ Set-ActivePane $this.Tag })
+    $pathBox.Add_Enter({ Set-ActivePane $this.Tag })
+    $list.Add_ItemActivate({ Open-Item $this.Tag })
+    $up.Add_Click({ Set-ActivePane $this.Tag; Open-Parent $this.Tag })
+    $drive.Add_SelectionChangeCommitted({
+        Set-ActivePane $this.Tag
+        Open-Folder $this.Tag ([string]$this.SelectedItem)
+        $this.Tag.List.Focus()
+    })
+    $pathBox.Add_KeyDown({
+        if ($_.KeyCode -eq "Return") {
+            $_.SuppressKeyPress = $true
+            Open-Folder $this.Tag $this.Text.Trim().Trim('"')
+            $this.Tag.List.Focus()
+        }
+    })
+    # A double-click opens the item, so it must not also tick it
+    $list.Add_MouseDown({ $this.Tag.DoubleClick = $_.Clicks -gt 1 })
+    $list.Add_MouseUp({ $this.Tag.DoubleClick = $false })
+    $list.Add_ItemCheck({
+        $modifiers = [System.Windows.Forms.Control]::ModifierKeys
+        if ($this.Tag.DoubleClick -or ($modifiers -band ([System.Windows.Forms.Keys]"Shift, Control")) -or
+            ($this.Items[$_.Index].Text -eq "[..]")) {
+            $_.NewValue = $_.CurrentValue
+        }
+    })
+    $list.Add_PreviewKeyDown({ if ($_.KeyCode -eq "Tab") { $_.IsInputKey = $true } })
+    $list.Add_KeyDown({
+        $pane = $this.Tag
+        if ($_.KeyCode -eq "Back") {
+            Open-Parent $pane
+        } elseif ($_.KeyCode -eq "Tab") {
+            (Get-OtherPane).List.Focus()
+        } elseif ($_.KeyCode -eq "Insert" -and $this.FocusedItem) {
+            $item = $this.FocusedItem
+            $item.Checked = -not $item.Checked
+            if ($item.Index + 1 -lt $this.Items.Count) {
+                $next = $this.Items[$item.Index + 1]
+                $this.SelectedItems.Clear()
+                $next.Selected = $true
+                $next.Focused = $true
+                $next.EnsureVisible()
+            }
+        } elseif ($_.Control -and $_.KeyCode -eq "A") {
+            foreach ($item in $this.Items) { if ($item.Tag) { $item.Selected = $true } }
+        } else { return }
+        $_.Handled = $true
+        $_.SuppressKeyPress = $true
+    })
+    $pane
+}
+
+$script:panes = @((New-Pane 0), (New-Pane 1))
+
+$bottom = New-Object System.Windows.Forms.FlowLayoutPanel
+$bottom.Dock = "Bottom"
+$bottom.AutoSize = $true
+$bottom.Padding = New-Object System.Windows.Forms.Padding(4)
+$form.Controls.Add($bottom)
+
+function New-Button($text, $action) {
+    $button = New-Object System.Windows.Forms.Button
+    $button.Text = $text
+    $button.AutoSize = $true
+    $button.Height = 30
+    $button.Add_Click($action)
+    $bottom.Controls.Add($button)
+    $button
+}
+
+function New-Checkbox($text) {
+    $box = New-Object System.Windows.Forms.CheckBox
+    $box.Text = $text
+    $box.AutoSize = $true
+    $box.Margin = New-Object System.Windows.Forms.Padding(12, 8, 0, 0)
+    $bottom.Controls.Add($box)
+    $box
+}
+
+$copyButton = New-Button "F5 Copy" { Start-Transfer $false }
+$moveButton = New-Button "F6 Move" { Start-Transfer $true }
+$folderButton = New-Button "F7 New folder" { New-Folder }
+$refreshButton = New-Button "F2 Refresh" { Update-Panes }
+$script:cancelButton = New-Button "Esc Cancel" { Stop-Transfer }
+$cancelButton.Enabled = $false
+$script:actionButtons = @($copyButton, $moveButton, $folderButton, $refreshButton)
+
+$script:newerBox = New-Checkbox "Keep newer files at destination"
+$script:mirrorBox = New-Checkbox "Mirror folders on copy (deletes extras)"
+$script:logBox = New-Checkbox "Write log file"
+
+$status = New-Object System.Windows.Forms.StatusStrip
+$script:statusLabel = New-Object System.Windows.Forms.ToolStripStatusLabel
+$statusLabel.Spring = $true
+$statusLabel.TextAlign = "MiddleLeft"
+$statusLabel.Text = "Double-click a folder to open it. Tick or highlight items, then Copy or Move to the other side."
+$script:progress = New-Object System.Windows.Forms.ToolStripProgressBar
+$progress.Style = "Marquee"
+$progress.Visible = $false
+[void]$status.Items.Add($statusLabel)
+[void]$status.Items.Add($progress)
+$form.Controls.Add($status)
+
+# The panes fill whatever the bottom bars leave
+$layout.BringToFront()
+
+$script:timer = New-Object System.Windows.Forms.Timer
+$timer.Interval = 200
+$timer.Add_Tick({ Step-Transfer })
+
+$form.Add_KeyDown({
+    switch ($_.KeyCode) {
+        "F2" { if (-not $script:busy) { Update-Panes } }
+        "F5" { Start-Transfer $false }
+        "F6" { Start-Transfer $true }
+        "F7" { New-Folder }
+        "Escape" { Stop-Transfer }
+        default { return }
+    }
+    $_.Handled = $true
 })
 
-$rightBrowseButton.Add_Click({
-    Browse-Folder $rightPathBox
-    Load-Directory $rightPathBox.Text $rightFileList
+$form.Add_FormClosing({
+    if ($script:busy) {
+        if (Confirm-Action "A transfer is still running. Cancel it and close?") { Stop-Transfer }
+        else { $_.Cancel = $true }
+    }
 })
 
-$leftPathBox.Add_TextChanged({
-    Load-Directory $leftPathBox.Text $leftFileList
-})
+$start = $env:USERPROFILE
+Open-Folder $panes[0] $start
+Open-Folder $panes[1] $start
+Set-ActivePane $panes[0]
 
-$rightPathBox.Add_TextChanged({
-    Load-Directory $rightPathBox.Text $rightFileList
-})
-
-$copyButton.Add_Click({
-    Start-Copy
-})
-
-# Load initial directories
-Load-Directory $leftPathBox.Text $leftFileList
-Load-Directory $rightPathBox.Text $rightFileList
-
-# Show form
-$form.Add_Shown({$form.Activate()})
-[System.Windows.Forms.Application]::Run($form)
+$form.Add_Shown({ $form.Activate(); [void]$script:panes[0].List.Focus() })
+if (-not $NoShow) { [void]$form.ShowDialog() }

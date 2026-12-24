@@ -5,11 +5,15 @@ Nothing to install: it needs only Windows and the built-in PowerShell.
 
 ## Window
 
-Double-click `FastCopy.bat`, pick the source (left) and destination (right), then press COPY.
+Double-click `FastCopy.bat`. You get two folder panes side by side.
 
-- **Mirror** deletes files in the destination that are not in the source.
-- **Incremental** skips source files that are older than the destination copy.
-- **Create log file** writes to the `logs` folder.
+- **Open a folder:** double-click it or press Enter. **Up**, Backspace or `[..]` goes back.
+- **Select:** tick the boxes, or highlight with Ctrl/Shift-click. Insert ticks and moves down.
+- **F5 Copy / F6 Move:** sends the selection from the active pane (blue path) to the other pane. You are asked to confirm first.
+- **F7** new folder, **F2** refresh, **Tab** switches panes, **Esc** cancels a transfer.
+- **Keep newer files at destination** does not overwrite a file with an older one.
+- **Mirror folders on copy** deletes files in the destination folder that are not in the source.
+- **Write log file** writes to the `logs` folder.
 
 ## Command line
 
