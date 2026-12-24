@@ -17,12 +17,24 @@ Copying 1,000,000 files with File Explorer can take hours. With FastCopy, the co
 - **Reach your NAS and network folders** as easily as a local drive.
 - **See everything,** hidden files included.
 
-## Get started
+## Install
 
-1. Download the project (green **Code** button, then **Download ZIP**) and unzip it.
-2. Double-click `FastCopy.bat`.
-3. Open your source on one side and your destination on the other.
+**You need:** a Windows PC. There is no installer and nothing else to add.
+
+1. On this page, click the green **Code** button, then **Download ZIP**.
+2. Right-click the downloaded ZIP, choose **Properties**, tick **Unblock** if you see it, then click **OK**.
+3. Right-click the ZIP again, choose **Extract All**, and pick a folder, for example `C:\FastCopy`.
+
+## Run
+
+1. Open the extracted folder (`FastCopy-main`) and double-click **`FastCopy.bat`**.
+2. If Windows shows **Windows protected your PC**, click **More info**, then **Run anyway**. Do this only for a copy you downloaded from this page.
+3. Open your source folder on one side and your destination on the other.
 4. Tick what you want, then press **F5** to copy, **F6** to move or **F9** to zip.
+
+**Tip:** for a desktop shortcut, right-click `FastCopy.bat`, choose **Show more options** (Windows 11), then **Send to** > **Desktop (create shortcut)**.
+
+**To update or remove:** download the new ZIP and extract it again, or delete the folder.
 
 The optional **Mirror** setting deletes files in the destination that are not in the source, so leave it off unless you want that.
 
