@@ -14,6 +14,7 @@ Double-click `FastCopy.bat`. You get a classic two-panel file manager layout wit
 - **Queue:** keep browsing while a transfer runs. Another Copy or Move waits its turn; double-click a waiting one to remove it.
 - **Copy only if newer** (on by default): an older file never replaces a newer one, and Copy does not ask first. Move and Mirror still ask.
 - **F9 Zip:** zips the selection into the other pane's folder, using fast compression. It never overwrites an existing zip.
+- **Network and NAS:** press the `\\` button (or Net menu) and type `\\MYNAS` to see its shares, or map a drive and press F2. Sign-in is handled by Windows.
 - **Progress:** percent done, average speed and an estimate of the time left.
 - **Mirror folders on copy** deletes files in the destination folder that are not in the source.
 - **Write log file** writes to the `logs` folder.

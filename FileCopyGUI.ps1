@@ -30,16 +30,71 @@ function Format-Size([long]$bytes) {
 # Quote a path for robocopy; a trailing backslash must be doubled or it swallows the closing quote
 function Format-Arg($value) { '"' + ($value -replace '(\\+)$', '$1$1') + '"' }
 
+# ---------------- Network ----------------
+
+# True for \\server on its own, which shows that computer's shared folders
+function Test-ServerPath($path) { $path -match '^\\\\[^\\]+\\?$' }
+
+function Test-NetworkPath($path) {
+    if ($path.StartsWith('\\')) { return $true }
+    try { (New-Object System.IO.DriveInfo([System.IO.Path]::GetPathRoot($path))).DriveType -eq "Network" }
+    catch { $false }
+}
+
+# Up from a share goes to the computer's share list
+function Get-ParentPath($path) {
+    if (Test-ServerPath $path) { return $null }
+    if ($path -match '^(\\\\[^\\]+)\\[^\\]+\\?$') { return $Matches[1] }
+    Split-Path $path -Parent
+}
+
+function Get-Shares($server) {
+    $lines = @(& net.exe view $server /all 2>&1 | ForEach-Object { "$_" })
+    if ($LASTEXITCODE) { throw (($lines | Where-Object { $_.Trim() }) -join " ") }
+    $listing = $false
+    foreach ($line in $lines) {
+        if ($line -match '^-{5,}') { $listing = $true; continue }
+        if ($listing -and $line -match '^(.+?)\s{2,}Disk\b') {
+            $name = $Matches[1]
+            [pscustomobject]@{ Name = $name; FullName = "$server\$name"; PSIsContainer = $true
+                Attributes = [System.IO.FileAttributes]::Directory; LastWriteTime = $null }
+        }
+    }
+}
+
+function Connect-Network {
+    $address = [Microsoft.VisualBasic.Interaction]::InputBox(
+        "Computer or NAS address, for example \\MYNAS or \\192.168.1.20\share", "Open network location", "\\").Trim().Trim('"')
+    if ($address -and $address -ne "\\") {
+        if (-not $address.StartsWith('\\')) { $address = "\\" + $address }
+        Open-Folder $script:active $address
+        [void]$script:active.List.Focus()
+    }
+}
+
+# Windows' own dialog, so any password goes to Windows and never through FastCopy
+function Show-MapDrive { Start-Process rundll32.exe -ArgumentList "shell32.dll,SHHelpShortcuts_RunDLL Connect" }
+
 # ---------------- Panes ----------------
 
 function Open-Folder($pane, $path, $focusName) {
     try {
         if ($path -match '^[A-Za-z]:$') { $path += "\" }
-        $full = (Get-Item -LiteralPath $path -Force -ErrorAction Stop).FullName
-        $entries = @(Get-ChildItem -LiteralPath $full -Force -ErrorAction Stop |
-            Sort-Object @{ Expression = { -not $_.PSIsContainer } }, Name)
+        if (Test-ServerPath $path) {
+            $full = $path.TrimEnd('\')
+            $entries = @(Get-Shares $full | Sort-Object Name)
+        } else {
+            $full = (Get-Item -LiteralPath $path -Force -ErrorAction Stop).FullName
+            $entries = @(Get-ChildItem -LiteralPath $full -Force -ErrorAction Stop |
+                Sort-Object @{ Expression = { -not $_.PSIsContainer } }, Name)
+        }
     } catch {
-        Show-Message "Cannot open folder:`n$path`n`n$($_.Exception.Message)"
+        $problem = "Cannot open folder:`n$path`n`n$($_.Exception.Message)"
+        if ($path.StartsWith('\\')) {
+            if (Confirm-Action "$problem`n`nIf it needs a password, open it in Windows Explorer, sign in there, then try again here.`n`nOpen Explorer now?") {
+                Start-Process explorer.exe -ArgumentList (Format-Arg $path)
+            }
+        } else { Show-Message $problem }
         $pane.PathBox.Text = $pane.Path
         return
     }
@@ -50,7 +105,7 @@ function Open-Folder($pane, $path, $focusName) {
     $list.BeginUpdate()
     $list.Items.Clear()
 
-    if (Split-Path $full -Parent) {
+    if (Get-ParentPath $full) {
         $up = $list.Items.Add("[..]", "up")
         $up.Tag = $null
     }
@@ -73,7 +128,8 @@ function Open-Folder($pane, $path, $focusName) {
             $pane.Files++
             $pane.Bytes += $entry.Length
         }
-        [void]$item.SubItems.Add($entry.LastWriteTime.ToString("yyyy-MM-dd HH:mm"))
+        $date = if ($entry.LastWriteTime) { $entry.LastWriteTime.ToString("yyyy-MM-dd HH:mm") } else { "" }
+        [void]$item.SubItems.Add($date)
         $flags = ""
         foreach ($flag in @(@("ReadOnly", "r"), @("Archive", "a"), @("Hidden", "h"), @("System", "s"))) {
             $flags += if ($entry.Attributes -band [System.IO.FileAttributes]$flag[0]) { $flag[1] } else { "-" }
@@ -124,7 +180,7 @@ function Update-Footer($pane) {
 }
 
 function Open-Parent($pane) {
-    $parent = Split-Path $pane.Path -Parent
+    $parent = Get-ParentPath $pane.Path
     if ($parent) { Open-Folder $pane $parent (Split-Path $pane.Path -Leaf) }
 }
 
@@ -160,6 +216,7 @@ function Get-OtherPane {
 
 function Update-Panes {
     foreach ($p in $script:panes) {
+        Set-Drives $p
         $list = $p.List
         $ticked = @($list.CheckedItems | ForEach-Object { $_.Tag.Name })
         $marked = @($list.SelectedItems | Where-Object { $_.Tag } | ForEach-Object { $_.Tag.Name })
@@ -168,7 +225,7 @@ function Update-Panes {
 
         $before = $p.Path
         $path = $before
-        while ($path -and -not (Test-Path -LiteralPath $path)) { $path = Split-Path $path -Parent }
+        while ($path -and -not (Test-ServerPath $path) -and -not (Test-Path -LiteralPath $path)) { $path = Get-ParentPath $path }
         if (-not $path) { continue }
         Open-Folder $p $path $focus
         if ($p.Path -ne $before) { continue }
@@ -200,6 +257,7 @@ function Test-SameFolder($a, $b) {
 
 # Returns why a transfer cannot run, or nothing when it can
 function Get-Problem($t) {
+    if ($t.Move -and (Test-ServerPath $t.Source)) { return "Whole network shares cannot be moved. Open the share and pick what is inside." }
     if (-not (Test-Path -LiteralPath $t.Destination)) { return "The destination folder does not exist." }
     if (-not $t.Zip -and ($t.Source.TrimEnd('\') -eq $t.Destination.TrimEnd('\') -or (Test-SameFolder $t.Source $t.Destination))) {
         return "Both panes show the same folder. Open a different folder in the other pane."
@@ -340,6 +398,8 @@ function Invoke-Transfer($t) {
     $common = @("/MT:16", "/R:2", "/W:2", "/NP", "/NDL", "/BYTES", "/XJ")
     $script:scans = New-Object System.Collections.Queue
     if ($t.Newer) { $common += "/XO" }
+    $network = (Test-NetworkPath $t.Source) -or (Test-NetworkPath $t.Destination)
+    if ($network) { $common += "/FFT" }
     if ($t.Log) {
         $logDir = Join-Path $PSScriptRoot "logs"
         New-Item -ItemType Directory -Path $logDir -Force | Out-Null
@@ -408,6 +468,7 @@ function Add-Scan($what, $move, $newer) {
     $options = @("/L", "/NFL", "/NDL", "/NJH", "/BYTES", "/XJ", "/R:0", "/W:0")
     if ($move) { $options += "/IS", "/IT" }
     if ($newer) { $options += "/XO" }
+    if ($network) { $options += "/FFT" }
     $script:scans.Enqueue((@($what) + $options) -join " ")
 }
 
@@ -687,6 +748,33 @@ $layout.RowCount = 1
 [void]$layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle("Percent", 100)))
 $form.Controls.Add($layout)
 
+function Set-Drives($pane) {
+    $items = $pane.Drives.Items
+    for ($i = $items.Count - 1; $i -ge 0; $i--) {
+        if ($items[$i] -is [System.Windows.Forms.ToolStripButton]) { $items.RemoveAt($i) }
+    }
+    $at = 0
+    foreach ($d in [System.IO.DriveInfo]::GetDrives()) {
+        $button = New-Object System.Windows.Forms.ToolStripButton
+        $button.Text = $d.Name.Substring(0, 1).ToLower()
+        $button.Tag = $d.Name.ToUpper()
+        $button.ToolTipText = $d.Name
+        $button | Add-Member -NotePropertyName Pane -NotePropertyValue $pane
+        $button.Add_Click({
+            Set-ActivePane $this.Pane
+            Open-Folder $this.Pane $this.Tag
+            [void]$this.Pane.List.Focus()
+        })
+        $items.Insert($at++, $button)
+    }
+    $network = New-Object System.Windows.Forms.ToolStripButton
+    $network.Text = "\\"
+    $network.ToolTipText = "Open a network computer or NAS"
+    $network | Add-Member -NotePropertyName Pane -NotePropertyValue $pane
+    $network.Add_Click({ Set-ActivePane $this.Pane; Connect-Network })
+    $items.Insert($at, $network)
+}
+
 function New-Pane([int]$column) {
     $panel = New-Object System.Windows.Forms.Panel
     $panel.Dock = "Fill"
@@ -731,20 +819,8 @@ function New-Pane([int]$column) {
     $list.Tag = $pane
     $pathBox.Tag = $pane
 
-    foreach ($d in [System.IO.DriveInfo]::GetDrives()) {
-        $button = New-Object System.Windows.Forms.ToolStripButton
-        $button.Text = $d.Name.Substring(0, 1).ToLower()
-        $button.Tag = $d.Name.ToUpper()
-        $button.ToolTipText = $d.Name
-        $button | Add-Member -NotePropertyName Pane -NotePropertyValue $pane
-        $button.Add_Click({
-            Set-ActivePane $this.Pane
-            Open-Folder $this.Pane $this.Tag
-            [void]$this.Pane.List.Focus()
-        })
-        [void]$drives.Items.Add($button)
-    }
     [void]$drives.Items.Add($info)
+    Set-Drives $pane
 
     $list.Add_Enter({ Set-ActivePane $this.Tag })
     $pathBox.Add_Enter({ Set-ActivePane $this.Tag })
@@ -839,6 +915,7 @@ function Add-Menu($title, $entries) {
 }
 Add-Menu "&Files" @(@("Copy  (F5)", { Start-Transfer $false }), @("Move  (F6)", { Start-Transfer $true }),
     @("Zip  (F9)", { Start-Zip }), @("New folder  (F7)", { New-Folder }), @("Exit  (Alt+F4)", { $script:form.Close() }))
+Add-Menu "&Net" @(@("Open network location...", { Connect-Network }), @("Map network drive...", { Show-MapDrive }))
 Add-Menu "&Mark" @(@("Mark all", { Set-Marks $true }), @("Unmark all", { Set-Marks $false }))
 Add-Menu "&Show" @(, @("Refresh  (F2)", { Update-Panes }))
 Add-Menu "&Help" @(, @("Keys", { Show-Message "Enter open, Backspace up, Tab other side.`nInsert or right-click marks a file.`nF3 view, F4 edit, F5 copy, F6 move, F7 new folder, F9 zip, Esc cancel." }))
