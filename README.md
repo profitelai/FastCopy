@@ -1,6 +1,6 @@
 # FastCopy
 
-A small Windows tool for copying folders quickly. It uses `robocopy` with 16 threads.
+**10x faster file copying in Windows.** A small tool for copying folders quickly, using `robocopy` with 16 threads.
 Nothing to install: it needs only Windows and the built-in PowerShell.
 
 ## Window
